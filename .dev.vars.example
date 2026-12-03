@@ -1,0 +1,6 @@
+# Copy to .dev.vars for `npm run dev` (local only — never commit).
+BOT_TOKEN=123456:ABC-your-botfather-token
+WEBHOOK_SECRET=some-random-string
+TELEGRAM_API_ROOT=http://localhost:8081
+# Optional for scheduled photo posts; keep it unset for ordinary local development.
+# NEXTCLOUD_SHARE_URL=https://cloud.example.com/s/SHARE_TOKEN

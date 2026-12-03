@@ -1,0 +1,35 @@
+// Cloudflare Workers configuration for uvitgbot.
+// Before deploying:
+//   npx wrangler kv namespace create MODERATION
+// ...and paste the returned id into "id" below.
+{
+	"name": "uvitgbot",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-11-01",
+	"observability": {
+		"enabled": true
+	},
+	"triggers": {
+		"crons": ["0 18 * * *"] // Every day at UTC.
+	},
+	"vars": {
+		"DAILY_PHOTO_CHAT_ID": "-1003709176887"
+	},
+	"durable_objects": {
+		"bindings": [
+			{ "name": "CHAT_ACTIVITY", "class_name": "ChatActivity" },
+			{ "name": "DAILY_PHOTO", "class_name": "DailyPhoto" }
+		]
+	},
+	"migrations": [
+		{ "tag": "v1", "new_sqlite_classes": ["ChatActivity"] },
+		{ "tag": "v2", "new_sqlite_classes": ["DailyPhoto"] }
+	],
+	"kv_namespaces": [
+		{
+			"binding": "MODERATION",
+			"id": "2c3c770286c34382bff094da696b84a6",
+			"remote": true
+		}
+	]
+}
