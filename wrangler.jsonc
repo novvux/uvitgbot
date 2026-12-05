@@ -10,11 +10,12 @@
 		"enabled": true
 	},
 	"triggers": {
-		"crons": ["0 18 * * *"] // Every day at UTC.
+		"crons": ["0 09 * * *"] // Every day at UTC.
 	},
 	"vars": {
 		"DAILY_PHOTO_CHAT_ID": "-1003709176887"
 	},
+	"ai": { "binding": "AI", "remote": true },
 	"durable_objects": {
 		"bindings": [
 			{ "name": "CHAT_ACTIVITY", "class_name": "ChatActivity" },
@@ -31,5 +32,20 @@
 			"id": "2c3c770286c34382bff094da696b84a6",
 			"remote": true
 		}
-	]
+	],
+	// AI is a remote-only binding. This environment never connects to live resources.
+	"env": {
+		"offline": {
+			"vars": { "BABBLE_AI_MODEL": "off" },
+			"durable_objects": {
+				"bindings": [
+					{ "name": "CHAT_ACTIVITY", "class_name": "ChatActivity" },
+					{ "name": "DAILY_PHOTO", "class_name": "DailyPhoto" }
+				]
+			},
+			"kv_namespaces": [
+				{ "binding": "MODERATION", "id": "local-moderation" }
+			]
+		}
+	}
 }

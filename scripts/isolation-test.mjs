@@ -4,9 +4,9 @@ import { flipCommand } from "../src/commands/flip.ts";
 import { pickCommand } from "../src/commands/pick.ts";
 import { rollCommand } from "../src/commands/roll.ts";
 import {
-  BABBLE_RECENT_REPLIES, BABBLE_WARMUP, BABBLE_WORD_LIMIT, chooseBabble, emptyBabbleModel,
-  learnedBabble, starterBabble, trainBabble, trainingWords,
-} from "../src/babble.ts";
+  BABBLE_TEXT_LIMIT, BABBLE_WARMUP, BABBLE_WORD_LIMIT, MAX_CONTEXTS, MAX_TRAINING_FINGERPRINTS,
+  MAX_TRANSITIONS, emptyBabbleModel, fingerprint, learnedBabble, trainBabble, trainingWords,
+} from "../src/babble/markov.ts";
 
 async function replyFor(command, match = "") {
   const replies = [];
@@ -34,34 +34,24 @@ for (const input of ["one", "one||two", `one|${"a".repeat(81)}`, Array(11).fill(
   assert.match(await replyFor(pickCommand, input), /Example: \/pick/);
 }
 
-for (let i = 0; i < 100; i++) {
-  const sentence = starterBabble(() => i / 100);
-  assert.match(sentence, /^[А-ЯЁ][а-яё ,]+[.!?]$/u);
-  assert.ok(sentence.split(" ").length <= BABBLE_WORD_LIMIT);
-  const answer = starterBabble(() => i / 100, "Почему расстроился чайник?");
-  assert.match(answer, /^Потому что [а-яё ,]+\.$/u);
-  assert.ok(answer.split(" ").length <= BABBLE_WORD_LIMIT);
-}
-const recent = [];
-for (let i = 0; i < 2 * BABBLE_RECENT_REPLIES; i++) {
-  // A constant draw forces the generator to find a fresh combination without relying on luck.
-  const { memory } = chooseBabble(recent, undefined, () => 0);
-  assert.ok(!recent.some((entry) => entry.fingerprint === memory.fingerprint));
-  const lastThree = recent.slice(-3);
-  assert.ok(!lastThree.some((entry) => entry.shape === memory.shape));
-  for (const [part, index] of Object.entries(memory.parts)) {
-    assert.ok(!lastThree.some((entry) => entry.parts?.[part] === index), `reused recent ${part}`);
-  }
-  recent.push(memory);
-  if (recent.length > BABBLE_RECENT_REPLIES) recent.shift();
-}
 const cleanWords = ["кажется,", "кот", "всё", "перепроверил"];
 assert.deepEqual(trainingWords("Кажется, КОТ всё перепроверил!"), cleanWords);
+assert.deepEqual(trainingWords("Кот!"), ["кот"]);
 for (const text of [
-  "Очень коротко", "Это ссылка на https://example.org", "Привет, @user, как дела?",
+  "", "Это ссылка на https://example.org", "Привет, @user, как дела?",
   "Тут оказалось ровно 123 ответа", "Здесь есть\nперенос строки", "Вторая фраза. Ещё одна!",
   "Проверка для example.рф сегодня", "/неизвестная команда для бота", "слово ".repeat(BABBLE_WORD_LIMIT + 1),
+  `${"а".repeat(24)} `.repeat(Math.ceil(BABBLE_TEXT_LIMIT / 25) + 1),
 ]) assert.equal(trainingWords(text), undefined, text);
+
+const letters = "абвгдежзийклмнопрстуфхцчшщъыьэюя";
+const suffix = (i) => letters[(i >> 10) & 31] + letters[(i >> 5) & 31] + letters[i & 31];
+const longLine = Array.from({ length: BABBLE_WORD_LIMIT }, (_, i) => `слово${suffix(i)}`).join(" ");
+assert.ok(longLine.length > 220 && longLine.length <= BABBLE_TEXT_LIMIT);
+assert.equal(trainingWords(longLine).length, BABBLE_WORD_LIMIT);
+const longModel = emptyBabbleModel();
+for (let i = 0; i < BABBLE_WARMUP; i++) trainBabble(longModel, trainingWords(longLine));
+assert.equal(learnedBabble(longModel, () => 0).split(" ").length, BABBLE_WORD_LIMIT);
 
 const model = emptyBabbleModel();
 for (let i = 1; i < BABBLE_WARMUP; i++) trainBabble(model, cleanWords);
@@ -69,27 +59,55 @@ assert.equal(learnedBabble(model), undefined, "wait for enough examples");
 trainBabble(model, cleanWords);
 assert.equal(learnedBabble(model, () => 0), "Кажется, кот всё перепроверил.");
 trainBabble(model, ["кажется,", "кот", "уже", "ушёл"]);
-assert.equal(learnedBabble(model, () => 0), "Кажется, кот всё перепроверил.");
-assert.equal(learnedBabble(model, () => 0.999), "Кажется, кот уже ушёл.");
-const learnedReply = chooseBabble([], model, () => 0);
-assert.equal(learnedReply.text, "Кажется, кот всё перепроверил.");
-const freshReply = chooseBabble([learnedReply.memory], model, () => 0);
-assert.notEqual(freshReply.text, learnedReply.text);
-assert.notEqual(freshReply.memory.shape, undefined, "a repeated learned reply falls back to nonsense");
+assert.equal(learnedBabble(model, () => 0.999), undefined, "a recorded copy is penalized even on a branching path");
+assert.equal(learnedBabble(model, () => 0, "", () => false), undefined, "no fallback generator");
+
+const remix = emptyBabbleModel();
+const lines = [["старый", "кот", "тихо", "считает", "звёзды"], ["новый", "пёс", "тихо", "считает", "облака"]];
+for (let i = 0; i < BABBLE_WARMUP; i++) trainBabble(remix, lines[i % lines.length]);
+let remixDraws = 0;
+const novel = learnedBabble(remix, () => remixDraws++ === 10 ? 0.999 : 0);
+assert.equal(novel, "Старый кот тихо считает облака.", "try another draw before allowing a whole-message copy");
 
 const topics = emptyBabbleModel();
 for (let i = 0; i < BABBLE_WARMUP - 1; i++) trainBabble(topics, ["тихий", "вагон", "сегодня", "дрожит"]);
 trainBabble(topics, ["плотник", "сегодня", "зажёг", "маяк"]);
-assert.equal(learnedBabble(topics, () => 0), "Тихий вагон сегодня дрожит.");
-const topicalReply = chooseBabble([], topics, () => 0, "Где видели маяк?");
-assert.equal(topicalReply.text, "Плотник сегодня зажёг маяк.", "steer to a rare keyword late in the sentence");
-assert.equal(learnedBabble(topics, () => 0, "Кто зажег?"), topicalReply.text, "match ё and е");
-assert.match(chooseBabble([], topics, () => 0, "Где гироскоп?").text, /^Там, где /u, "unfamiliar topics get nonsense");
-assert.match(chooseBabble([topicalReply.memory], topics, () => 0, "Где маяк?").text, /^Там, где /u, "don't repeat a recent topical reply");
-assert.notEqual(chooseBabble([], topics, () => 0, "Плотник  сегодня зажёг маяк?").text, topicalReply.text, "don't echo the question");
+const topicalReply = "Плотник сегодня зажёг маяк.";
+assert.equal(learnedBabble(topics, () => 0, "Где видели маяк?"), topicalReply, "find a keyword late in the sentence");
+assert.equal(learnedBabble(topics, () => 0, "Кто зажег?"), topicalReply, "match ё and е");
+assert.equal(learnedBabble(topics, () => 0, "Где гироскоп?"), "Тихий вагон сегодня дрожит.", "unknown topics stay in the same chain");
+assert.equal(learnedBabble(topics, () => 0, "Где маяк?", (text) => fingerprint(text) !== fingerprint(topicalReply)),
+  "Тихий вагон сегодня дрожит.", "don't repeat a recent topical reply");
+
+const edgeCount = (m) => Array.from(m.transitions.values()).reduce((sum, choices) => sum + choices.size, 0);
+const legacy = { examples: topics.examples, transitions: topics.transitions };
+assert.equal(learnedBabble(legacy, () => 0.5, "Где маяк?"), undefined, "penalize unbranched old lines");
+trainBabble(legacy, trainingWords("Плотник, сегодня зажёг маяк!"));
+trainBabble(legacy, trainingWords("ПЛОТНИК сегодня зажёг маяк?"));
+assert.equal(legacy.trainingFingerprints.size, 1, "fingerprints ignore case and punctuation");
+assert.equal(legacy.transitionCount, edgeCount(legacy), "old models acquire an accurate edge count");
+
+const capped = emptyBabbleModel();
+trainBabble(capped, ["самое", "старое"]);
+const [oldest] = capped.trainingFingerprints;
+for (let i = 0; i < MAX_TRAINING_FINGERPRINTS + 1; i++) trainBabble(capped, ["строка", suffix(i)]);
+assert.equal(capped.trainingFingerprints.size, MAX_TRAINING_FINGERPRINTS);
+assert.ok(!capped.trainingFingerprints.has(oldest), "evict the oldest fingerprint when full");
+assert.equal(capped.transitions.size, MAX_CONTEXTS);
+assert.equal(capped.transitionCount, edgeCount(capped));
+
+const branched = emptyBabbleModel();
+for (let i = 0; i < 32; i++) {
+  for (let j = 0; j < 32; j++) {
+    for (let k = 0; k < 16; k++) trainBabble(branched, [`основа${suffix(i)}`, `узел${suffix(j)}`, `ветка${suffix(k)}`]);
+  }
+}
+assert.ok(branched.transitions.size < MAX_CONTEXTS);
+assert.ok(branched.transitionCount <= MAX_TRANSITIONS && branched.transitionCount > MAX_TRANSITIONS - 32);
+assert.equal(branched.transitionCount, edgeCount(branched));
 
 const loops = emptyBabbleModel();
 for (let i = 0; i < BABBLE_WARMUP; i++) trainBabble(loops, ["кот", "кот", "кот", "кот"]);
 assert.equal(learnedBabble(loops, () => 0), undefined, "don't return truncated loops");
 
-console.log("Fun command and babble model tests passed.");
+console.log("Fun command and Markov model tests passed.");

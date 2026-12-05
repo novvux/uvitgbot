@@ -13,10 +13,10 @@ Telegram group bot for fun commands, activity rankings, and warnings, running on
 | `/flip` | everyone | flip a coin |
 | `/8ball Will I win?` | everyone | ask the magic 8-ball a yes/no question |
 | `/pick pizza \| tacos \| sushi` | everyone | pick one option at random |
-| `/babble [question]` | everyone | generate a short Russian line or a playful reply to a question |
+| `/babble [text]` | everyone | reply using the chat's selected Babble mode |
+| `/babblesettings status` / `markov` / `ai` / `off` / `reset` | group admins | inspect settings, select one mode, or erase the Markov model |
 | `/warn <reason>` | group admins | reply to warn a member; 3 warnings trigger a 1-hour mute |
 | `/warns` | group admins | reply to see a member's warnings |
-| `/babblelearn on` / `/babblelearn off` | group admins | enable learning, or stop learning and delete the group's model |
 
 Use Telegram's built-in controls to ban, remove, restrict, or delete messages.
 For the warning workflow, grant the bot permission to restrict members in
@@ -52,43 +52,67 @@ changing privacy mode).
 
 Each counted webhook makes one call to the group's SQLite Durable Object and
 no Telegram API calls for counting. `/top` reads the same object and uses the
-Telegram API to send or edit the leaderboard. Other public commands and babble
-replies use the webhook response. No additional Cloudflare binding is needed.
+Telegram API to send or edit the leaderboard. No additional Cloudflare binding
+is needed for activity.
 
 ### Russian babble
 
-`/babble` works immediately by combining Russian words and phrases into absurd
-one-liners, like «Картонный кит маринует круглый вторник на дне чайника.» In groups,
-the bot also babbles when a user mentions its `@username` in text or a media
-caption, or replies directly to one of its messages. It replies to the triggering message with
-one sentence of at most 16 words. Ordinary messages, messages from bots, and
-retried deliveries don't trigger automatic replies. Commands take precedence.
-For `@username` mentions to work reliably, make the bot a group admin or disable
-its privacy mode in @BotFather. No dictionary, chat export, API key, or
-additional Cloudflare binding is needed.
+Babble has two mutually exclusive engines. Group admins use `/babblesettings`:
 
-Put a question in the same message after the command, for example
-`/babble Где искать чайник?`. The bot looks for Russian keywords in the
-current group's learned model. If it can't make a matching line, it gives a
-playful answer anyway (`Где…` can get `Там, где…`, for example). This is
-keyword-guided babble, not a factual question-answering system.
+| Setting | Behavior |
+|---|---|
+| `status` (or no argument) | Show the active mode, Markov warm-up, or the configured AI model |
+| `markov` | Learn from new group messages and generate replies only with the Markov chain |
+| `ai` | Use Workers AI for every Babble trigger; stop Markov training |
+| `off` | Stop automatic replies and training; keep the Markov model for later |
+| `reset` | Delete the group's Markov model and recent-reply fingerprints without changing modes |
 
-Chat learning is **off by default**. Tell participants before a group admin
-runs `/babblelearn on`: learned replies can repeat parts of messages verbatim.
-The bot samples one in four message IDs and only learns from new, short, plain
-Russian messages. It skips commands, bot messages, forwards, and text with
-links, mentions, or other Telegram entities. It must be able to receive ordinary
-group messages (see privacy mode above). The model contains bounded word-transition
-counts, not a message log, and stays in that group's existing SQLite Durable
-Object. After 16 accepted samples, the bot tries the learned model on every
-`/babble <question>` and on half of plain `/babble` and automatic replies. It
-falls back to nonsense if it can't finish a short, relevant line (or if the
-result repeats the question or a recent reply). Questions sent as commands
-aren't training samples. Each group remembers fingerprints of its last 24
-babble replies and avoids reusing the patterns and ingredients of its last three
-nonsense replies. This only adds one small storage write per babble reply, not
-per ordinary message.
-`/babblelearn off` stops learning and clears that group's model.
+The old wordlist generator and the `/babblelearn` and `/babbleai` commands have
+been removed. On upgrade, a group that previously enabled full AI (`all`) stays
+in AI mode; otherwise, a group with an existing Markov model stays in Markov
+mode. Other groups start off, including groups that used only question-based AI:
+full AI now includes mentions and replies, so a group admin must opt in.
+
+In either mode, `/babble`, mentions of the bot in text or captions, and direct
+replies to the bot can trigger a response. Commands take precedence. Ordinary
+messages, bots, edits, and retries don't trigger replies. A bare `/babble` sent
+in reply to another message targets the original message; adding text after the
+command targets the command itself. Private chats use AI for `/babble` only.
+
+#### Markov chain
+
+Tell participants before enabling `markov`: generated replies can contain
+fragments of chat messages. For the bot to receive ordinary messages, make it a
+group admin or turn off privacy mode in @BotFather. It trains on new one-line
+Russian messages with up to **40 words and 600 characters**. It skips commands,
+bots, forwards, messages sent via other bots, protected messages, and text with
+links, mentions, or other entities. Training isn't retroactive.
+
+The chain warms up after 16 samples. It stores up to **4,096 contexts**,
+**12,288 transitions**, and **8,192 training fingerprints** in the group's
+existing SQLite Durable Object, with no message log. It generates up to 40 words
+and avoids repeating its last 48 replies. The generator tries to match keywords
+from the command or quoted text, then tries without keywords in the same chain.
+Whole-message or deterministic copies are allowed only as a last resort, with a
+5% chance. When the chain can't create a reply, an explicit `/babble` gives a
+notice; automatic triggers stay quiet. Neither case invokes AI.
+
+#### Workers AI
+
+The model sees up to 800 characters each from the current request and the
+replied-to text or caption. It never receives unrelated messages, chat history,
+protected text, or media. Tell participants before enabling `ai` in a group.
+The bot has no AI cooldown or per-chat daily cap; [Cloudflare's Workers AI Free
+quota](https://developers.cloudflare.com/workers-ai/platform/pricing/) still
+applies. Inference failures never cause a switch to Markov.
+
+The default is `@cf/google/gemma-4-26b-a4b-it` through the `AI` binding. Override
+it with `BABBLE_AI_MODEL` in the top-level `vars` in `wrangler.jsonc`, or set it
+to `off` to disable hosted inference without changing group settings. `npm run
+dev` uses the offline environment; `npm run test:babble-ai` uses mocks. If AI
+isn't responding, check `/babblesettings status` and `npx wrangler tail --env=""`.
+Inference failure logs include the model and error category, not the prompt or
+reply.
 
 ## Adding a new command
 
@@ -186,7 +210,8 @@ npm run test:commands            # fun command logic (no server required)
 npm run test:daily-photo         # scheduled posting and restart dedup (starts its own mocks)
 npm run test:e2e                 # menu setup and webhook round-trip against wrangler dev
 npm run test:activity            # assert leaderboard delivery, sorting, filters, and paging
-npm run test:babble              # assert babble triggers and opt-in learning
+npm run test:babble              # Markov settings, training, and automatic replies
+npm run test:babble-ai           # AI routing, mode migration, and uncapped requests with mocks
 ```
 
 The example sets `TELEGRAM_API_ROOT=http://localhost:8081` so the dev bot
@@ -206,7 +231,7 @@ src/commands/types.ts    Command interface (name, description, adminOnly, handle
 src/commands/*.ts        one file per command — drop-in modules
 src/middleware.ts        requireAdmin gate (native Telegram admins)
 src/storage/warns.ts     warning persistence on Cloudflare KV
-src/babble.ts            Russian templates, bounded Markov model, and training filter
+src/babble/              mode settings, reply routing, persistence, Markov chain, and AI inference
 src/activity-view.ts     leaderboard options and UTC day boundaries
 src/storage/activity.ts per-group counts, recent breakdown, and optional babble model
 src/utils/               duration parsing, target resolution, HTML helpers

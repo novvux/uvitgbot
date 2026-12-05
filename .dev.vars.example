@@ -2,5 +2,7 @@
 BOT_TOKEN=123456:ABC-your-botfather-token
 WEBHOOK_SECRET=some-random-string
 TELEGRAM_API_ROOT=http://localhost:8081
+# npm run dev uses the offline environment (no Workers AI binding).
+BABBLE_AI_MODEL=off
 # Optional for scheduled photo posts; keep it unset for ordinary local development.
 # NEXTCLOUD_SHARE_URL=https://cloud.example.com/s/SHARE_TOKEN

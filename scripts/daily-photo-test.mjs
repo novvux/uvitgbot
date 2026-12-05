@@ -72,6 +72,7 @@ const origin = `http://127.0.0.1:${mock.address().port}`;
 const state = await mkdtemp(join(tmpdir(), "uvitgbot-daily-photo-"));
 const start = () => unstable_dev("src/index.ts", {
   config: "wrangler.jsonc",
+  env: "offline",
   local: true,
   persistTo: state,
   vars: {

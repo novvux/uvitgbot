@@ -53,7 +53,7 @@ assert.equal((await (await setup("&mode=commands")).json()).webhook, undefined, 
 const publicCommands = ["help", "top", "roll", "flip", "8ball", "pick", "babble", "start"];
 for (const [type, expected] of [
   ["default", publicCommands],
-  ["all_chat_administrators", [...publicCommands, "warn", "warns", "babblelearn"]],
+  ["all_chat_administrators", [...publicCommands, "warn", "warns", "babblesettings"]],
 ]) {
   const menu = await telegram("getMyCommands", { scope: { type } });
   assert.deepEqual(menu.map(({ command }) => command), expected);

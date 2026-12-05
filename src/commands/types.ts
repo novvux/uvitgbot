@@ -7,6 +7,7 @@ import type { Env } from "../types";
  */
 export interface BotContext extends Context {
   match: string;
+  defer(task: Promise<void>): void;
 }
 
 /**

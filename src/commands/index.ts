@@ -10,7 +10,8 @@ import { flipCommand } from "./flip";
 import { eightBallCommand } from "./eightball";
 import { pickCommand } from "./pick";
 import { startCommand, topCommand } from "./top";
-import { babbleCommand, babbleLearnCommand } from "./babble";
+import { babbleCommand } from "../babble/command";
+import { babbleSettingsCommand } from "../babble/settings";
 
 /**
  * Every command the bot serves. To add a new one:
@@ -28,7 +29,7 @@ export const commands: Command[] = [
   startCommand,
   warnCommand,
   warnsCommand,
-  babbleLearnCommand,
+  babbleSettingsCommand,
 ];
 
 const commandIndex = new Map(commands.map((cmd) => [cmd.name, cmd]));

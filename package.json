@@ -5,7 +5,7 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "wrangler dev --env offline",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "set-webhook": "node scripts/set-webhook.mjs",
@@ -14,6 +14,7 @@
     "test:e2e": "node scripts/e2e-test.mjs",
     "test:activity": "node scripts/activity-test.mjs",
     "test:babble": "node scripts/babble-test.mjs",
+    "test:babble-ai": "node scripts/babble-ai-test.mjs",
     "test:daily-photo": "node scripts/daily-photo-test.mjs"
   },
   "dependencies": {

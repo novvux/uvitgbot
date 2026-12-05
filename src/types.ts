@@ -13,9 +13,13 @@ import type { DailyPhoto } from "./storage/daily-photo";
 export interface Env {
   BOT_TOKEN: string;
   WEBHOOK_SECRET: string;
+  /** Hosted inference, optional in offline development. */
+  AI?: Ai;
+  /** Empty or "off" disables inference globally. Otherwise override the default model ID. */
+  BABBLE_AI_MODEL?: string;
   /** KV namespace storing warnings, keyed per chat + user. */
   MODERATION: KVNamespace;
-  /** SQLite-backed message counts and optional babble model, one Durable Object per group. */
+  /** SQLite-backed group activity and Babble state, keyed by Telegram chat ID. */
   CHAT_ACTIVITY: DurableObjectNamespace<ChatActivity>;
   /** Persistent daily posting ledger, one Durable Object per destination chat. */
   DAILY_PHOTO: DurableObjectNamespace<DailyPhoto>;

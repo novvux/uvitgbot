@@ -3,11 +3,11 @@ import type { Message, Update, UserFromGetMe } from "grammy/types";
 import type { Env } from "./types";
 import type { BotContext } from "./commands/types";
 import { commandIndex, registerCommands } from "./commands";
-import { replyBabble } from "./commands/babble";
+import { replyBabble } from "./babble/command";
+import { trainingWords } from "./babble/markov";
 import { TOP_CALLBACK_PREFIX, handleTopCallback } from "./commands/top";
 import { handleSetup } from "./setup";
 import { userName } from "./utils/user";
-import { BABBLE_SAMPLE_EVERY, trainingWords } from "./babble";
 
 export { ChatActivity } from "./storage/activity";
 export { DailyPhoto } from "./storage/daily-photo";
@@ -57,7 +57,7 @@ export default {
     }
   },
 
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, execution: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname === SETUP_PATH) {
@@ -86,26 +86,28 @@ export default {
     const requestedCommand = commandName(message ?? update?.channel_post);
     const command = requestedCommand === undefined ? undefined : commandIndex.get(requestedCommand);
     const topCallback = update?.callback_query?.data?.startsWith(TOP_CALLBACK_PREFIX) === true;
-    let newGroupMessage = false;
+    const babbleCommand = command?.name === "babble" || command?.name === "babblesettings";
+    let newGroupMessage: boolean | undefined;
     // /top is read-only so asking for the ranking doesn't change it.
     if (
       command?.name !== "top" && message && from && !from.is_bot && !message.sender_chat &&
       message.message_id > 0 && (message.chat.type === "group" || message.chat.type === "supergroup")
     ) {
       const name = userName(from).replace(/\s+/g, " ").trim() || "unknown";
-      // Sample plain, original text only. The group's object decides whether to learn it.
-      const words = message.message_id % BABBLE_SAMPLE_EVERY === 0 && message.text &&
-        !message.entities?.length && !message.forward_origin && !message.via_bot &&
+      // The group's object only trains in Markov mode.
+      const words = message.text && !message.entities?.length && !message.forward_origin && !message.via_bot &&
         !message.has_protected_content ? trainingWords(message.text) : undefined;
       try {
         newGroupMessage = await env.CHAT_ACTIVITY.getByName(String(message.chat.id))
           .record(message.message_id, from.id, name, message.date, words);
       } catch (err) {
         // Retry ordinary updates, but don't let stats storage block moderation.
-        if (!command) throw err;
+        if (!command || babbleCommand) throw err;
         console.error("failed to record group activity:", err);
       }
     }
+
+    if (babbleCommand && newGroupMessage === false) return new Response();
 
     const cache = cachedBotInfo;
     const botInfo = cache && cache.token === env.BOT_TOKEN && cache.apiRoot === env.TELEGRAM_API_ROOT
@@ -121,6 +123,10 @@ export default {
         // Private rankings need delivery errors from Telegram; callbacks acknowledge and edit.
         canUseWebhookReply: (method) => !topCallback && command?.name !== "top" && !command?.adminOnly && method === "sendMessage",
       },
+    });
+    bot.use((ctx, next) => {
+      ctx.defer = (task) => execution.waitUntil(task);
+      return next();
     });
     if (topCallback) {
       bot.catch((err) => console.error("activity dashboard error:", err.error));

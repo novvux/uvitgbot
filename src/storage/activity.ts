@@ -1,15 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import { TOP_HISTORY_DAYS, TOP_MINIMUMS, TOP_PAGE_SIZE, TOP_WINDOWS, utcDay } from "../activity-view";
 import type { TopOptions } from "../activity-view";
-import { BABBLE_RECENT_REPLIES, chooseBabble, emptyBabbleModel, trainBabble } from "../babble";
-import type { BabbleMemory, BabbleModel } from "../babble";
+import { configureBabble, generateGroupBabble, trainGroupBabble } from "../babble/storage";
+import type { BabbleReply, BabbleSetting, BabbleSettings } from "../babble/storage";
 
 // Telegram keeps pending updates for at most 24 hours. Keep extra margin for retries.
 const DEDUP_WINDOW = 48 * 60 * 60 * 1000;
 const PRUNE_INTERVAL = 60 * 60 * 1000;
-const BABBLE_KEY = "babble:v1";
-const BABBLE_RECENT_KEY = "babble:recent:v1";
-const BABBLE_LEARNED_CHANCE = 0.5;
 
 const LEADER_ORDERS = [
   "message_count DESC, user_id ASC",
@@ -49,6 +46,15 @@ export class ChatActivity extends DurableObject<unknown> {
     `);
   }
 
+  private prune(now: number, firstDay: number): void {
+    // Avoid scheduled requests: trim retry IDs only while the chat is active.
+    if (now < this.nextPrune) return;
+    const { sql } = this.ctx.storage;
+    sql.exec("DELETE FROM seen_messages WHERE received_at < ?", now - DEDUP_WINDOW);
+    sql.exec("DELETE FROM activity_daily WHERE day < ?", firstDay);
+    this.nextPrune = now + PRUNE_INTERVAL;
+  }
+
   /** Returns whether this is the first delivery of the message. */
   record(messageId: number, userId: number, name: string, sentAt: number, words?: string[]): boolean {
     const { storage } = this.ctx;
@@ -56,12 +62,7 @@ export class ChatActivity extends DurableObject<unknown> {
     const today = utcDay(now / 1000);
     const firstDay = today - TOP_HISTORY_DAYS + 1;
 
-    // Avoid scheduled requests: trim retry IDs only while the group is active.
-    if (now >= this.nextPrune) {
-      storage.sql.exec("DELETE FROM seen_messages WHERE received_at < ?", now - DEDUP_WINDOW);
-      storage.sql.exec("DELETE FROM activity_daily WHERE day < ?", firstDay);
-      this.nextPrune = now + PRUNE_INTERVAL;
-    }
+    this.prune(now, firstDay);
 
     return storage.transactionSync(() => {
       const added = storage.sql.exec(
@@ -88,31 +89,26 @@ export class ChatActivity extends DurableObject<unknown> {
 
       // One model write per sampled message, not one SQLite row per transition.
       // Use the activity dedup transaction so retried messages don't train twice.
-      if (words) {
-        const model = storage.kv.get<BabbleModel>(BABBLE_KEY);
-        if (model) {
-          trainBabble(model, words);
-          storage.kv.put(BABBLE_KEY, model);
-        }
-      }
+      if (words) trainGroupBabble(storage.kv, words);
       return true;
     });
   }
 
-  setBabbleLearning(enabled: boolean): void {
-    const { kv } = this.ctx.storage;
-    if (!enabled) kv.delete(BABBLE_KEY);
-    else if (!kv.get(BABBLE_KEY)) kv.put(BABBLE_KEY, emptyBabbleModel());
+  babbleSettings(setting?: BabbleSetting): BabbleSettings {
+    const { storage } = this.ctx;
+    return storage.transactionSync(() => configureBabble(storage.kv, setting));
   }
 
-  babble(question = ""): string {
-    const { kv } = this.ctx.storage;
-    const tryModel = question !== "" || Math.random() < BABBLE_LEARNED_CHANCE;
-    const model = tryModel ? kv.get<BabbleModel>(BABBLE_KEY) : undefined;
-    const recent = kv.get<BabbleMemory[]>(BABBLE_RECENT_KEY) ?? [];
-    const { text, memory } = chooseBabble(recent, model, Math.random, question);
-    kv.put(BABBLE_RECENT_KEY, [...recent, memory].slice(-BABBLE_RECENT_REPLIES));
-    return text;
+  babbleReply(question: string): BabbleReply {
+    return generateGroupBabble(this.ctx.storage.kv, question);
+  }
+
+  claimPrivateBabble(messageId: number): boolean {
+    const now = Date.now();
+    this.prune(now, utcDay(now / 1000) - TOP_HISTORY_DAYS + 1);
+    return this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO seen_messages VALUES (?, ?)", messageId, now,
+    ).rowsWritten > 0;
   }
 
   top(options: TopOptions, requester: number): Leader[] {
