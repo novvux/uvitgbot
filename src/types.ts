@@ -17,6 +17,8 @@ export interface Env {
   AI?: Ai;
   /** Empty or "off" disables inference globally. Otherwise override the default model ID. */
   BABBLE_AI_MODEL?: string;
+  /** Model that reads chat batches. Empty or "off" disables background reading. */
+  BABBLE_READER_MODEL?: string;
   /** KV namespace storing warnings, keyed per chat + user. */
   MODERATION: KVNamespace;
   /** SQLite-backed group activity and Babble state, keyed by Telegram chat ID. */

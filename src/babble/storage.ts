@@ -14,7 +14,7 @@ const RECENT_KEY = "babble:recent:v1";
 const LEGACY_AI_MODE_KEY = "babble:ai:mode:v1";
 const LEGACY_AI_USAGE_KEY = "babble:ai:usage:v1";
 
-function modeFor(kv: Store): BabbleMode {
+export function getBabbleMode(kv: Store): BabbleMode {
   const mode = kv.get<BabbleMode>(MODE_KEY);
   if (mode) return mode;
   // Don't expand question-only AI to mentions/replies without an admin opting in.
@@ -25,7 +25,7 @@ function modeFor(kv: Store): BabbleMode {
 }
 
 export function configureBabble(kv: Store, setting?: BabbleSetting): BabbleSettings {
-  let mode = modeFor(kv);
+  let mode = getBabbleMode(kv);
   if (setting === "reset") {
     kv.delete(MODEL_KEY);
     kv.delete(RECENT_KEY);
@@ -37,14 +37,14 @@ export function configureBabble(kv: Store, setting?: BabbleSetting): BabbleSetti
 }
 
 export function trainGroupBabble(kv: Store, words: string[]): void {
-  if (modeFor(kv) !== "markov") return;
+  if (getBabbleMode(kv) !== "markov") return;
   const model = kv.get<BabbleModel>(MODEL_KEY) ?? emptyBabbleModel();
   trainBabble(model, words);
   kv.put(MODEL_KEY, model);
 }
 
 export function generateGroupBabble(kv: Store, question: string): BabbleReply {
-  const mode = modeFor(kv);
+  const mode = getBabbleMode(kv);
   if (mode !== "markov") return { mode };
   const model = kv.get<BabbleModel>(MODEL_KEY);
   if (!model) return { mode, samples: 0 };

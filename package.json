@@ -15,6 +15,7 @@
     "test:activity": "node scripts/activity-test.mjs",
     "test:babble": "node scripts/babble-test.mjs",
     "test:babble-ai": "node scripts/babble-ai-test.mjs",
+    "test:babble-memory": "node scripts/babble-memory-test.mjs",
     "test:daily-photo": "node scripts/daily-photo-test.mjs"
   },
   "dependencies": {

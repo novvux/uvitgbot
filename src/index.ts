@@ -5,6 +5,7 @@ import type { BotContext } from "./commands/types";
 import { commandIndex, registerCommands } from "./commands";
 import { replyBabble } from "./babble/command";
 import { trainingWords } from "./babble/markov";
+import { memoryInput } from "./babble/memory";
 import { TOP_CALLBACK_PREFIX, handleTopCallback } from "./commands/top";
 import { handleSetup } from "./setup";
 import { userName } from "./utils/user";
@@ -98,8 +99,9 @@ export default {
       const words = message.text && !message.entities?.length && !message.forward_origin && !message.via_bot &&
         !message.has_protected_content ? trainingWords(message.text) : undefined;
       try {
+        const history = requestedCommand === undefined ? memoryInput(message) : undefined;
         newGroupMessage = await env.CHAT_ACTIVITY.getByName(String(message.chat.id))
-          .record(message.message_id, from.id, name, message.date, words);
+          .record(message.message_id, from.id, name, message.date, words, history);
       } catch (err) {
         // Retry ordinary updates, but don't let stats storage block moderation.
         if (!command || babbleCommand) throw err;

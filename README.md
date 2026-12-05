@@ -99,12 +99,12 @@ notice; automatic triggers stay quiet. Neither case invokes AI.
 
 #### Workers AI
 
-The model sees up to 800 characters each from the current request and the
-replied-to text or caption. It never receives unrelated messages, chat history,
-protected text, or media. Tell participants before enabling `ai` in a group.
-The bot has no AI cooldown or per-chat daily cap; [Cloudflare's Workers AI Free
-quota](https://developers.cloudflare.com/workers-ai/platform/pricing/) still
-applies. Inference failures never cause a switch to Markov.
+Without memory, the model sees only the current request and the replied-to
+text or caption, up to 800 characters each. Workers AI doesn't receive protected
+text or media. Tell participants before enabling `ai` in a group.
+The bot has no cooldown or daily cap on solicited replies; [Cloudflare's Workers
+AI Free quota](https://developers.cloudflare.com/workers-ai/platform/pricing/)
+still applies. Inference failures never cause a switch to Markov.
 
 The default is `@cf/google/gemma-4-26b-a4b-it` through the `AI` binding. Override
 it with `BABBLE_AI_MODEL` in the top-level `vars` in `wrangler.jsonc`, or set it
@@ -113,6 +113,45 @@ dev` uses the offline environment; `npm run test:babble-ai` uses mocks. If AI
 isn't responding, check `/babblesettings status` and `npx wrangler tail --env=""`.
 Inference failure logs include the model and error category, not the prompt or
 reply.
+
+#### Workers AI memory
+
+Memory is **off by default**. Notify participants before enabling it: the
+reader model sees eligible group messages even if they aren't addressed to the
+bot. A group admin can choose one of the following in `ai` mode:
+
+| Command | Behavior |
+|---|---|
+| `/babblesettings memory on` | Archive new messages and extract notes; reply only to normal Babble triggers |
+| `/babblesettings memory proactive` | Also let the reader ask the chat model to post without a command |
+| `/babblesettings memory off` | Pause collection, reading, proactive posts, and history lookup |
+| `/babblesettings memory clear` | Delete stored history and notes immediately without changing the setting |
+| `/babblesettings memory` | Show the setting and both model IDs |
+
+The bot retains up to 500 characters per eligible message for **24 hours** in
+the existing per-group SQLite Durable Object. It can't fetch messages from
+before opt-in. Protected text, forwards, bot messages, commands, links, code,
+and contact-like messages are excluded. To receive ordinary group messages,
+the bot must be an admin or have privacy mode disabled in @BotFather.
+
+Every 20 minutes while there's work, a Durable Object alarm sends a bounded
+batch of new messages to `@cf/zai-org/glm-4.7-flash`. It extracts sourced notes
+about slang, jokes, decisions, and group projects, not personal profiles. Notes
+expire after **30 days** and stay in the same group's SQLite object. The reader
+has its own batch cap of 72 per UTC day to leave quota for replies; both models
+still share Cloudflare's account quota. On a busy day not every message will be
+summarized, but eligible text is still searchable while retained. Set `BABBLE_READER_MODEL` in the
+production Wrangler `vars` to override the reader, or `off` to keep recent
+history without background inference.
+
+The chat model receives a few recent messages from the same topic and relevant
+notes. It can use `chat_history` to search, page backward, or fetch an exact
+message ID anywhere **in that group**, within the retention window. This
+requires a chat model supporting function calling. Proactive requests can only
+produce a silent reply in the source message's group/topic, at most once an
+hour and six times per UTC day. The chat model can decline. Switching away from
+AI pauses memory; `/babblesettings memory clear` removes it rather than waiting
+for expiration.
 
 ## Adding a new command
 
@@ -212,6 +251,7 @@ npm run test:e2e                 # menu setup and webhook round-trip against wra
 npm run test:activity            # assert leaderboard delivery, sorting, filters, and paging
 npm run test:babble              # Markov settings, training, and automatic replies
 npm run test:babble-ai           # AI routing, mode migration, and uncapped requests with mocks
+npm run test:babble-memory       # reader alarms, history lookup, and autonomous posts with mocks
 ```
 
 The example sets `TELEGRAM_API_ROOT=http://localhost:8081` so the dev bot

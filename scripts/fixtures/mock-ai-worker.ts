@@ -1,10 +1,41 @@
 import worker, { ChatActivity as AppChatActivity } from "../../src/index";
 import { emptyBabbleModel, trainBabble } from "../../src/babble/markov";
+import { HISTORY_TTL_MS } from "../../src/babble/memory";
 import type { Env } from "../../src/types";
 
 export { DailyPhoto } from "../../src/index";
 
+function mockAi(env: Env): Ai {
+  return {
+    async run(model: string, input: unknown) {
+      const response = await fetch(`${env.TELEGRAM_API_ROOT}/test/ai`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model, input }),
+      });
+      if (!response.ok) throw new Error(`${response.headers.get("x-test-ai-code") ?? response.status}: mock inference error`);
+      return response.json();
+    },
+  } as Ai;
+}
+
 export class ChatActivity extends AppChatActivity {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, { ...env, AI: mockAi(env) });
+  }
+
+  testAlarmTime(): Promise<number | null> {
+    return this.ctx.storage.getAlarm();
+  }
+
+  async runTestAlarm(): Promise<void> {
+    await this.ctx.storage.deleteAlarm();
+    await super.alarm();
+  }
+
+  expireTestHistory(): void {
+    this.ctx.storage.sql.exec("UPDATE babble_history SET saved_at = ?", Date.now() - HISTORY_TTL_MS - 1000);
+  }
   seedLegacyBabble(mode: string, samples: number): void {
     const { kv } = this.ctx.storage;
     kv.put("babble:ai:mode:v1", mode);
@@ -19,28 +50,22 @@ export class ChatActivity extends AppChatActivity {
 
 export default {
   async fetch(request: Request, env: Env, execution: ExecutionContext) {
-    if (new URL(request.url).pathname === "/test/legacy") {
+    const path = new URL(request.url).pathname;
+    if (path === "/test/legacy" || path === "/test/memory-alarm" || path === "/test/next-alarm" || path === "/test/expire-history") {
       if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) return new Response(null, { status: 403 });
       const { chatId, mode, samples } = await request.json<{ chatId: number; mode: string; samples: number }>();
       const namespace = env.CHAT_ACTIVITY as DurableObjectNamespace<ChatActivity>;
-      await namespace.getByName(String(chatId)).seedLegacyBabble(mode, samples);
+      const activity = namespace.getByName(String(chatId));
+      if (path === "/test/legacy") await activity.seedLegacyBabble(mode, samples);
+      else if (path === "/test/memory-alarm") await activity.runTestAlarm();
+      else if (path === "/test/next-alarm") return Response.json(await activity.testAlarmTime());
+      else await activity.expireTestHistory();
       return new Response();
     }
-    const mock = {
-      async run(model: string, input: unknown) {
-        const response = await fetch(`${env.TELEGRAM_API_ROOT}/test/ai`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ model, input }),
-        });
-        if (!response.ok) throw new Error(`${response.headers.get("x-test-ai-code") ?? response.status}: mock inference error`);
-        return response.json();
-      },
-    };
     const setup = request.headers.get("x-test-ai-setup");
     return worker.fetch(request, {
       ...env,
-      AI: setup === "missing" ? undefined : mock as Ai,
+      AI: setup === "missing" ? undefined : mockAi(env),
       BABBLE_AI_MODEL: setup === "disabled" ? "off" : env.BABBLE_AI_MODEL,
     }, execution);
   },

@@ -60,13 +60,21 @@ export async function replyBabble(ctx: BotContext, env: Env, args?: string): Pro
   const replyCtx = new Context(ctx.update, new Api(env.BOT_TOKEN, { apiRoot: env.TELEGRAM_API_ROOT }), ctx.me);
   ctx.defer((async () => {
     let answer: string;
+    let revision: number | undefined;
     try {
-      answer = await generateAiBabble(ai, model, request, quote);
+      const topic = msg.is_topic_message ? (msg.message_thread_id ?? 0) : 0;
+      const memory = chat.type === "private" ? undefined : await activity.babbleMemoryContext(topic, msg.message_id, `${request} ${quote}`);
+      revision = memory?.revision;
+      answer = await generateAiBabble(ai, model, request, quote, memory && {
+        ...memory,
+        lookup: (query) => activity.babbleHistory(memory.revision, query),
+      });
     } catch (error) {
       const failure = babbleAiFailure(error);
       console.warn("Babble AI inference failed", { model, ...failure });
       answer = failure.code === 3036 ? "Дневная квота Workers AI исчерпана. Попробуйте завтра." : AI_UNAVAILABLE;
     }
+    if (revision !== undefined && !await activity.babbleMemoryCurrent(revision)) return;
     await replyCtx.reply(answer, { reply_parameters, link_preview_options: { is_disabled: true } });
   })().catch((error) => console.error("Babble AI delivery failed", {
     code: error instanceof GrammyError ? error.error_code : undefined,
