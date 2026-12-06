@@ -62,6 +62,22 @@ function inference({ model, input }) {
     const [first] = prompt.messages;
     assert.ok(prompt.messages.every((entry) => !Object.hasOwn(entry, "author_id") && !Object.hasOwn(entry, "sent_at")));
     assert.ok(!prompt.filters?.some((entry) => Object.hasOwn(entry, "context")), "filter context isn't reader evidence");
+    if (first.text === "Проверка сроков заметок") {
+      assert.match(input.messages[0].content, /ttl_hours — целое число часов хранения от 1 до 720/u);
+      return complete(JSON.stringify({ notes: [
+        { key: "эскиз", text: "Обсуждаем эскиз сегодня.", ttl_hours: 2 },
+        { key: "проект", text: "Долгосрочный проект группы.", ttl_hours: 48 },
+        { key: "предел", text: "Проверяем верхнюю границу.", ttl_hours: 58982 },
+        { key: "пропуск", text: "Пропущен срок хранения." },
+        { key: "строка", text: "Неверный тип срока хранения.", ttl_hours: "12" },
+        { key: "дробь", text: "Неверный дробный срок.", ttl_hours: 2.5 },
+      ].map((note) => ({ ...note, source_id: first.message_id, expires_at: Date.UTC(58982, 0, 1) })) }));
+    }
+    if (first.text === "Обновление срока заметки") {
+      return complete(JSON.stringify({ notes: [
+        { key: "проект", text: "Срок проекта изменился.", ttl_hours: 1, source_id: first.message_id },
+      ] }));
+    }
     if (first.text.startsWith("Интервал: ")) {
       return complete(JSON.stringify({ notes: [], poll_minutes: Number(first.text.split(": ")[1]) }));
     }
@@ -568,8 +584,50 @@ try {
   assert.equal(reactions.length, 1);
   assert.equal(sent.length, beforeReactions.sent, "reactions never send text");
   assert.equal(smartCalls.length, beforeReactions.smart, "emoji reactions don't invoke the chat model");
+  const retentionGroup = { ...group, id: group.id - 5 };
+  const retention = { chat: retentionGroup };
+  const getNotes = () => post("/test/notes", { chatId: retentionGroup.id });
+  const noteAlarm = () => post("/test/next-alarm", { chatId: retentionGroup.id });
+  function assertNoteTtl(note, source, hours, savedAfter, savedBefore) {
+    assert.equal(note.source_id, source.message.message_id);
+    assert.ok(Number.isSafeInteger(note.expires_at));
+    const duration = hours * 3_600_000;
+    assert.ok(note.expires_at >= savedAfter + duration && note.expires_at <= savedBefore + duration,
+      `${note.key} should expire ${hours} hours after it was saved`);
+  }
+  await settings("ai", retention);
+  await settings("memory on", retention);
+  const ttlSource = update("Проверка сроков заметок", retention);
+  await send(ttlSource);
+  const savedAfter = Date.now();
+  await alarm(retentionGroup);
+  const savedBefore = Date.now();
+  const notes = new Map((await getNotes()).map((note) => [note.key, note]));
+  assert.equal(notes.size, 6);
+  for (const [key, hours] of [["эскиз", 2], ["проект", 48], ["предел", 720], ["пропуск", 24], ["строка", 24], ["дробь", 24]]) {
+    assertNoteTtl(notes.get(key), ttlSource, hours, savedAfter, savedBefore);
+  }
+  assert.equal(await noteAlarm(), notes.get("эскиз").expires_at, "a new short TTL advances the cleanup alarm");
+
+  const newSource = update("Обновление срока заметки", retention);
+  await send(newSource);
+  const updatedAfter = Date.now();
+  await alarm(retentionGroup);
+  const updatedBefore = Date.now();
+  const refreshed = (await getNotes()).find(({ key }) => key === "проект");
+  assertNoteTtl(refreshed, newSource, 1, updatedAfter, updatedBefore);
+  assert.equal(await noteAlarm(), refreshed.expires_at);
+  const beforeExpiry = await ask("Что за проект?", retention);
+  assert.ok(beforeExpiry[0].prompt.memory_notes.includes("Срок проекта изменился."));
+  await post("/test/expire-note", { chatId: retentionGroup.id, key: "проект" });
+  const afterExpiry = await ask("Что за проект?", retention);
+  assert.ok(!afterExpiry[0].prompt.memory_notes.includes("Срок проекта изменился."), "expired notes are ignored even before cleanup");
+  await alarm(retentionGroup);
+  assert.deepEqual(await getNotes(), [...notes.values()].filter(({ key }) => key !== "проект"), "the alarm deletes only the expired note");
+  assert.equal(await noteAlarm(), notes.get("эскиз").expires_at);
+
   assert.deepEqual(errors, []);
-  console.log("Babble memory, reply chains, keyword filters, adaptive polling, and Telegram reaction tests passed.");
+  console.log("Babble memory, note TTLs, reply chains, keyword filters, adaptive polling, and Telegram reaction tests passed.");
 } finally {
   await worker?.stop();
   await new Promise((resolve) => mock.close(resolve));

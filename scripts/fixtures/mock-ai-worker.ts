@@ -55,6 +55,16 @@ export class ChatActivity extends AppChatActivity {
     new ChatMemory(storage);
   }
 
+  testNotes() {
+    return this.ctx.storage.sql.exec<{ key: string; source_id: number; expires_at: number }>(
+      "SELECT key, source_id, expires_at FROM babble_notes ORDER BY key",
+    ).toArray();
+  }
+
+  expireTestNote(key: string): void {
+    this.ctx.storage.sql.exec("UPDATE babble_notes SET expires_at = ? WHERE key = ?", Date.now() - 1000, key);
+  }
+
   expireTestHistory(): void {
     this.ctx.storage.sql.exec("UPDATE babble_history SET saved_at = ?", Date.now() - HISTORY_TTL_MS - 1000);
   }
@@ -73,15 +83,17 @@ export class ChatActivity extends AppChatActivity {
 export default {
   async fetch(request: Request, env: Env, execution: ExecutionContext) {
     const path = new URL(request.url).pathname;
-    if (["/test/legacy", "/test/memory-alarm", "/test/next-alarm", "/test/expire-history", "/test/legacy-history"].includes(path)) {
+    if (["/test/legacy", "/test/memory-alarm", "/test/next-alarm", "/test/expire-history", "/test/legacy-history", "/test/notes", "/test/expire-note"].includes(path)) {
       if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) return new Response(null, { status: 403 });
-      const { chatId, mode, samples } = await request.json<{ chatId: number; mode: string; samples: number }>();
+      const { chatId, mode, samples, key } = await request.json<{ chatId: number; mode: string; samples: number; key: string }>();
       const namespace = env.CHAT_ACTIVITY as DurableObjectNamespace<ChatActivity>;
       const activity = namespace.getByName(String(chatId));
       if (path === "/test/legacy") await activity.seedLegacyBabble(mode, samples);
       else if (path === "/test/memory-alarm") await activity.runTestAlarm();
       else if (path === "/test/next-alarm") return Response.json(await activity.testAlarmTime());
       else if (path === "/test/legacy-history") await activity.testLegacyHistoryUpgrade();
+      else if (path === "/test/notes") return Response.json(await activity.testNotes());
+      else if (path === "/test/expire-note") await activity.expireTestNote(key);
       else await activity.expireTestHistory();
       return new Response();
     }

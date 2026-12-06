@@ -6,9 +6,11 @@ import type { FilterAction, FilterOutcome, FilterResult, FilterTrigger, KeywordA
 import { PRIVATE_TEXT, REPLY_CHAIN_LIMIT, scrub } from "./thread";
 import type { HistoryMessage, MemoryInput, ReplyAnchor } from "./thread";
 
-export const HISTORY_TTL_MS = 24 * 60 * 60 * 1000;
-export const NOTE_TTL_MS = 30 * HISTORY_TTL_MS;
 const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+export const HISTORY_TTL_MS = 24 * HOUR_MS;
+export const DEFAULT_NOTE_TTL_HOURS = 24;
+export const MAX_NOTE_TTL_HOURS = 30 * 24;
 export const DEFAULT_READER_POLL_MINUTES = 5;
 export const MIN_READER_POLL_MINUTES = 2;
 export const MAX_READER_POLL_MINUTES = 20;
@@ -18,7 +20,7 @@ const MAX_BATCH_TEXT = 32_000;
 const MAX_HISTORY_PAGE = 6;
 const MAX_NOTES = 200;
 const MAX_ENGAGEMENT_AGE_MS = 7 * MINUTE_MS;
-const MIN_WAKE_INTERVAL_MS = 60 * MINUTE_MS;
+const MIN_WAKE_INTERVAL_MS = HOUR_MS;
 const MAX_WAKES_PER_DAY = 6;
 const MIN_REACTION_INTERVAL_MS = 5 * MINUTE_MS;
 const MAX_REACTIONS_PER_DAY = 12;
@@ -31,7 +33,7 @@ export type MemoryMode = "off" | "on" | "proactive";
 export type MemoryAction = MemoryMode | "clear";
 export type HistoryQuery = { message_id?: number; before_id?: number; query?: string };
 export type MemoryContext = { revision: number; recent: HistoryMessage[]; chain?: HistoryMessage[]; notes: string[]; filters?: KeywordFilter[] };
-export type MemoryNote = { key: string; text: string; source_id: number };
+export type MemoryNote = { key: string; text: string; source_id: number; ttl_hours?: number };
 export type ReaderResult = {
   notes: MemoryNote[];
   pollMinutes?: number;
@@ -60,7 +62,9 @@ const DAILY = "babble:memory:daily:v1";
 
 const normalize = (text: string) => text.toLowerCase().replace(/ё/gu, "е");
 const dayFor = (now: number) => Math.floor(now / HISTORY_TTL_MS);
-const nextHour = (at: number) => (Math.floor(at / MIN_WAKE_INTERVAL_MS) + 1) * MIN_WAKE_INTERVAL_MS;
+const nextHour = (at: number) => (Math.floor(at / HOUR_MS) + 1) * HOUR_MS;
+const noteTtlMs = (hours?: number) => (hours !== undefined && Number.isSafeInteger(hours) && hours > 0
+  ? Math.min(hours, MAX_NOTE_TTL_HOURS) : DEFAULT_NOTE_TTL_HOURS) * HOUR_MS;
 const fresh = (row: Row, now: number) => row.sent_at !== null && now - Math.min(row.sent_at, row.saved_at) <= MAX_ENGAGEMENT_AGE_MS;
 const messageColumns = "message_id, topic, author, author_id, text, reply_to_id, kind";
 
@@ -377,11 +381,13 @@ export class ChatMemory {
       const key = normalize(scrub(note.key)).slice(0, 60);
       const text = scrub(note.text).slice(0, 240);
       if (!source || !key || !text || PRIVATE_TEXT.test(`${key} ${text}`)) continue;
+      // The reader chooses a duration, never an absolute Unix timestamp.
+      const expiresAt = now + noteTtlMs(note.ttl_hours);
       sql.exec(`
-        INSERT INTO babble_notes VALUES (?, ?, ?, ?, ?)
+        INSERT INTO babble_notes (topic, key, text, source_id, expires_at) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (topic, key) DO UPDATE SET text = excluded.text, source_id = excluded.source_id,
           expires_at = excluded.expires_at
-      `, source.topic, key, text, source.message_id, now + NOTE_TTL_MS);
+      `, source.topic, key, text, source.message_id, expiresAt);
     }
     if (result.notes.length) sql.exec(`
       DELETE FROM babble_notes WHERE (topic, key) IN (
@@ -456,8 +462,8 @@ export class ChatMemory {
     const { sql } = this.storage;
     const history = sql.exec<{ oldest: number | null }>("SELECT MIN(saved_at) AS oldest FROM babble_history").one().oldest;
     const notes = sql.exec<{ oldest: number | null }>("SELECT MIN(expires_at) AS oldest FROM babble_notes").one().oldest;
-    // Batch cleanup instead of scheduling an alarm for each individual expiration.
-    let next = Math.min(history === null ? Infinity : nextHour(history + HISTORY_TTL_MS), notes === null ? Infinity : nextHour(notes));
+    // Batch raw history cleanup, but schedule note deletion for the earliest chosen expiry.
+    let next = Math.min(history === null ? Infinity : nextHour(history + HISTORY_TTL_MS), notes ?? Infinity);
     if (history !== null && readerAvailable && this.active()) {
       const cursor = this.cursor();
       const unread = sql.exec(`SELECT 1 FROM babble_history WHERE kind = 'user' AND (saved_at, message_id) > (?, ?) LIMIT 1`, cursor.time, cursor.id).toArray().length;

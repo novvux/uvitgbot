@@ -209,13 +209,25 @@ A Durable Object alarm sends a bounded batch of unread messages to
 adjust the interval for its group to **2–20 minutes** to make active discussions
 more timely or save quota in quiet chats. It doesn't call AI when there's
 nothing new to read. It extracts sourced notes about slang, jokes, decisions, and
-group projects, not personal profiles. Notes expire after **30 days** and stay
-in the same group's SQLite object. There are at most **288 batches per group per
-UTC day**; both models still share the account's free Workers AI quota, so that
-quota can run out sooner. On a busy day not every message will be summarized,
+group projects, not personal profiles. For each note the reader chooses a
+retention period of **1 hour to 30 days** from when it is saved or updated. The
+Worker defaults to **24 hours** if the model omits the duration or supplies an
+invalid one, and caps longer durations at **30 days**. The notes expire, not
+the Durable Object itself or its unrelated state. There are at most **288 batches
+per group per UTC day**; both models still share the account's free Workers AI
+quota, so that quota can run out sooner. On a busy day not every message will be summarized,
 but eligible text is still searchable while retained. Set `BABBLE_READER_MODEL`
 in the production Wrangler `vars` to override the reader, or `off` to keep
 recent history without background inference.
+
+In Cloudflare Data Studio, `babble_notes.expires_at` is a Unix timestamp in
+**milliseconds**. Convert it to seconds when displaying it as a date:
+
+```sql
+SELECT topic, key, datetime(expires_at / 1000, 'unixepoch') AS expires_at_utc
+FROM babble_notes
+ORDER BY expires_at;
+```
 
 In `memory proactive`, the reader can choose to prompt a text reply, add one
 native Telegram emoji reaction instead, or do nothing. It can act only on a
