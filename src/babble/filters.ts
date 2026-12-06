@@ -1,13 +1,17 @@
+import { PRIVATE_TEXT, scrub } from "./thread.ts";
+
 const FILTER_KEY = "babble:filters:v1";
 const MAX_FILTERS = 12;
-const MODEL_FILTER_TTL_MS = 24 * 60 * 60 * 1000;
+export const MAX_FILTER_CONTEXT_LENGTH = 160;
 
 type Kv = DurableObjectStorage["kv"];
-export type KeywordFilter = { keyword: string; source: "admin" | "reader" | "chat"; expiresAt?: number };
-export type FilterTrigger = { keyword: string; revision: number };
-export type KeywordAction = { op: "add" | "remove"; keyword: string };
+export type FilterMatch = { keyword: string; context?: string };
+export type KeywordFilter = FilterMatch & { source: "admin" | "reader" | "chat" };
+export type FilterTrigger = FilterMatch & { revision: number };
+export type FilterOutcome = "checking" | "skipped" | "sent" | "inference_failed" | "delivery_failed" | "suppressed";
+export type KeywordAction = { op: "add"; keyword: string; context?: string } | { op: "remove"; keyword: string };
 export type FilterAction = KeywordAction | { op: "clear" };
-export type FilterResult = "added" | "removed" | "cleared" | "not_found" | "invalid_keyword" | "full" | "admin_owned" | "inactive" | "not_observed";
+export type FilterResult = "added" | "removed" | "cleared" | "not_found" | "invalid_keyword" | "invalid_context" | "full" | "admin_owned" | "other_model_owned" | "triggering_filter" | "inactive" | "not_observed";
 
 function words(text: string): string[] {
   return text.normalize("NFKC").toLowerCase().replace(/ё/gu, "е").match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
@@ -26,14 +30,19 @@ export function matchesKeyword(text: string, keyword: string): boolean {
 }
 
 export function listFilters(kv: Kv, now: number): KeywordFilter[] {
-  return (kv.get<KeywordFilter[]>(FILTER_KEY) ?? []).filter((filter) => filter.expiresAt === undefined || filter.expiresAt > now);
+  const saved = kv.get<(KeywordFilter & { expiresAt?: number })[]>(FILTER_KEY) ?? [];
+  if (!saved.some(({ expiresAt }) => expiresAt !== undefined)) return saved;
+  // Upgrade active filters in place without bringing already expired watches back.
+  const active = saved.flatMap(({ expiresAt, ...filter }) => expiresAt === undefined || expiresAt > now ? [filter] : []);
+  kv.put(FILTER_KEY, active);
+  return active;
 }
 
-export function matchFilter(kv: Kv, text: string, now: number): string | undefined {
+export function matchFilter(kv: Kv, text: string, now: number): KeywordFilter | undefined {
   const filters = listFilters(kv, now);
   if (!filters.length) return;
   const normalized = ` ${words(text).join(" ")} `;
-  return filters.find(({ keyword }) => normalized.includes(` ${keyword} `))?.keyword;
+  return filters.find(({ keyword }) => normalized.includes(` ${keyword} `));
 }
 
 export function editFilter(kv: Kv, action: FilterAction, source: KeywordFilter["source"], now: number): FilterResult {
@@ -46,24 +55,32 @@ export function editFilter(kv: Kv, action: FilterAction, source: KeywordFilter["
   if (!keyword) return "invalid_keyword";
   const filters = listFilters(kv, now);
   const existing = filters.find((filter) => filter.keyword === keyword);
-  if (existing?.source === "admin" && source !== "admin") return "admin_owned";
+  if (existing && source !== "admin" && existing.source !== source) {
+    return existing.source === "admin" ? "admin_owned" : "other_model_owned";
+  }
   if (action.op === "remove") {
     if (!existing) return "not_found";
     kv.put(FILTER_KEY, filters.filter((filter) => filter !== existing));
     return "removed";
   }
+  const context = action.context === undefined ? existing?.context : scrub(action.context) || undefined;
+  if (context && (context.length > MAX_FILTER_CONTEXT_LENGTH || PRIVATE_TEXT.test(context) || context.includes("@"))) return "invalid_context";
+  if (existing?.source === source && existing.context === context) return "added";
   if (!existing && filters.length >= MAX_FILTERS) return "full";
-  kv.put(FILTER_KEY, [...filters.filter((filter) => filter !== existing), {
-    keyword, source, expiresAt: source === "admin" ? undefined : now + MODEL_FILTER_TTL_MS,
-  }]);
+  const rule: KeywordFilter = { keyword, source, ...(context ? { context } : {}) };
+  kv.put(FILTER_KEY, existing ? filters.map((filter) => filter === existing ? rule : filter) : [...filters, rule]);
   return "added";
 }
 
 export function parseFilterAction(name: "filter_add" | "filter_remove", raw: string): KeywordAction | undefined {
   try {
-    const value = JSON.parse(raw) as { keyword?: unknown } | null;
-    if (value && typeof value.keyword === "string" && Object.keys(value).length === 1) {
-      return { op: name === "filter_add" ? "add" : "remove", keyword: value.keyword };
+    const value = JSON.parse(raw) as { keyword?: unknown; context?: unknown } | null;
+    if (!value || typeof value.keyword !== "string") return;
+    const keys = Object.keys(value);
+    if (name === "filter_remove" && keys.length === 1) return { op: "remove", keyword: value.keyword };
+    if (name === "filter_add" && keys.every((key) => key === "keyword" || key === "context") &&
+        (value.context === undefined || typeof value.context === "string")) {
+      return { op: "add", keyword: value.keyword, context: value.context };
     }
   } catch {
     // Ignore malformed model output.
@@ -76,9 +93,15 @@ export const FILTER_TOOLS = (["add", "remove"] as const).map((op) => ({
     name: `filter_${op}`,
     description: op === "add"
       ? "Watch a specific word or short phrase observed in the group's conversation. A future match may invite the chat model to speak."
-      : "Stop watching an obsolete or noisy model-created filter. Administrator filters cannot be changed.",
+      : "Stop watching an obsolete filter that you created. Do not remove a filter just because you would skip one match.",
     parameters: {
-      type: "object", properties: { keyword: { type: "string" } }, required: ["keyword"], additionalProperties: false,
+      type: "object",
+      properties: {
+        keyword: { type: "string" },
+        ...(op === "add" ? { context: { type: "string", maxLength: MAX_FILTER_CONTEXT_LENGTH,
+          description: "Optional topic or condition that makes a future match relevant. Don't include personal details, links, or copied messages." } } : {}),
+      },
+      required: ["keyword"], additionalProperties: false,
     },
   },
 }));

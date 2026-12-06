@@ -4,6 +4,31 @@ import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { unstable_dev } from "wrangler";
 import { DEFAULT_BABBLE_AI_MODEL } from "../src/babble/ai.ts";
+import { editFilter, listFilters, matchFilter } from "../src/babble/filters.ts";
+
+// Legacy rules that are still active are kept; the stored copy no longer has an expiry.
+const filtersKey = "babble:filters:v1";
+const values = new Map([[filtersKey, [
+  { keyword: "старый", source: "reader", expiresAt: 100 },
+  { keyword: "действующий", source: "chat", expiresAt: 300 },
+  { keyword: "ручной", source: "admin" },
+]]]);
+const kv = { get: (key) => values.get(key), put: (key, value) => values.set(key, value) };
+const activeFilters = [{ keyword: "действующий", source: "chat" }, { keyword: "ручной", source: "admin" }];
+assert.deepEqual(listFilters(kv, 200), activeFilters);
+assert.deepEqual(listFilters(kv, 10 * 86_400_000), activeFilters);
+assert.equal(editFilter(kv, { op: "remove", keyword: "действующий" }, "reader", 300), "other_model_owned");
+assert.equal(editFilter(kv, { op: "add", keyword: "действующий" }, "reader", 300), "other_model_owned");
+assert.equal(editFilter(kv, { op: "add", keyword: "новый" }, "reader", 300), "added");
+assert.deepEqual(listFilters(kv, 10 * 86_400_000), [...activeFilters, { keyword: "новый", source: "reader" }]);
+
+assert.equal(editFilter(kv, { op: "add", keyword: "ручной", context: "https://example.test" }, "admin", 300), "invalid_context");
+assert.equal(editFilter(kv, { op: "add", keyword: "ручной", context: "д".repeat(161) }, "admin", 300), "invalid_context");
+assert.equal(editFilter(kv, { op: "add", keyword: "ручной", context: " Тема группы " }, "admin", 300), "added");
+assert.equal(editFilter(kv, { op: "add", keyword: "ручной" }, "admin", 300), "added");
+assert.deepEqual(matchFilter(kv, "Ручной, новый", 10 * 86_400_000), { ...activeFilters[1], context: "Тема группы" });
+assert.equal(editFilter(kv, { op: "add", keyword: "ручной", context: " " }, "admin", 300), "added");
+assert.deepEqual(matchFilter(kv, "Ручной, новый", 10 * 86_400_000), activeFilters[1]);
 
 const READER = "@cf/zai-org/glm-4.7-flash";
 const group = { id: -1001234000010, type: "supergroup", title: "Тест", is_forum: true };
@@ -14,8 +39,13 @@ const bot = { id: 1, is_bot: true, first_name: "Bot", username: "test_bot" };
 const readerCalls = [];
 const smartCalls = [];
 const sent = [];
+const reactions = [];
+const chatReactions = new Map();
 const errors = [];
 const longNote = "«шкаф» — домашний сервер группы.";
+const telescopeContext = "Советы по выбору оптики";
+const adminContext = "Настройка домашнего компьютера";
+const projectContext = "Обсуждение строительства";
 let nextId = 100;
 let requestedId;
 let worker;
@@ -30,10 +60,26 @@ function inference({ model, input }) {
   if (model === READER) {
     readerCalls.push({ input, prompt });
     const [first] = prompt.messages;
-    assert.ok(prompt.messages.every((entry) => !Object.hasOwn(entry, "author_id")));
+    assert.ok(prompt.messages.every((entry) => !Object.hasOwn(entry, "author_id") && !Object.hasOwn(entry, "sent_at")));
+    assert.ok(!prompt.filters?.some((entry) => Object.hasOwn(entry, "context")), "filter context isn't reader evidence");
+    if (first.text.startsWith("Интервал: ")) {
+      return complete(JSON.stringify({ notes: [], poll_minutes: Number(first.text.split(": ")[1]) }));
+    }
+    if (first.text.startsWith("Реакция ")) {
+      return complete(JSON.stringify({
+        notes: [],
+        // Even if GLM proposes both, a reaction takes priority and must never fall back to text.
+        wake: { message_id: first.message_id, reason: "Можно ответить" },
+        reaction: {
+          message_id: first.text === "Реакция на защищённое" ? requestedId : first.message_id,
+          emoji: first.text === "Реакция чужим эмодзи" ? "🔥" : "❤️",
+          chat_id: otherGroup.id,
+        },
+      }));
+    }
     if (first.text === "Наблюдаем телескоп") {
       assert.ok(input.tools.some((entry) => entry.function.name === "filter_add"));
-      if (input.messages.length === 2) return tool({ keyword: "Телескоп" }, "filter_add");
+      if (input.messages.length === 2) return tool({ keyword: "Телескоп", context: telescopeContext }, "filter_add");
       assert.equal(JSON.parse(input.messages.at(-1).content).result, "added");
       return complete('{"notes":[],"wake":null}');
     }
@@ -62,10 +108,12 @@ function inference({ model, input }) {
   const toolsUsed = input.messages.filter(({ role }) => role === "tool").length;
   if (prompt.request === "Продолжи обсуждение проекта") {
     assert.deepEqual(input.tools.map(({ function: { name } }) => name), ["chat_history", "filter_add", "filter_remove"]);
-    if (!toolsUsed) return tool({ keyword: "Обсерватория" }, "filter_add");
+    if (!toolsUsed) return tool({ keyword: "Обсерватория", context: projectContext }, "filter_add");
     assert.equal(JSON.parse(input.messages.at(-1).content).result, "added");
   }
   if (prompt.request === "Проверь права на фильтры") {
+    assert.ok(prompt.filters.some(({ keyword }) => keyword === "обсерватория"));
+    assert.ok(!JSON.stringify(prompt).includes(projectContext), "normal turns don't get a filter's purpose");
     if (!toolsUsed) return tool({ keyword: "настройка" }, "filter_remove");
     if (toolsUsed === 1) {
       assert.equal(JSON.parse(input.messages.at(-1).content).result, "admin_owned");
@@ -73,12 +121,31 @@ function inference({ model, input }) {
     }
     assert.equal(JSON.parse(input.messages.at(-1).content).result, "not_observed");
   }
-  if (prompt.filter_keyword === "обсерватория") {
-    if (!toolsUsed) return tool({ keyword: prompt.filter_keyword }, "filter_remove");
+  if (prompt.request === "Сними устаревший фильтр") {
+    if (!toolsUsed) return tool({ keyword: "обсерватория" }, "filter_remove");
     assert.equal(JSON.parse(input.messages.at(-1).content).result, "removed");
-    return complete("SKIP");
   }
-  if (prompt.filter_keyword) return complete(prompt.request.includes("без ответа") ? "SKIP" : "Ответ на фильтр.");
+  if (prompt.trigger) {
+    assert.equal(prompt.request, undefined, "a filter match isn't a request to the bot");
+    assert.equal(prompt.memory_notes, undefined);
+    assert.equal(prompt.filters, undefined);
+    assert.ok(!input.tools?.some(({ function: { name } }) => name === "chat_history"));
+    if (prompt.trigger.keyword === "обсерватория") {
+      assert.equal(prompt.trigger.context, projectContext);
+      if (!toolsUsed) return tool({ keyword: prompt.trigger.keyword }, "filter_remove");
+      if (toolsUsed === 1) {
+        assert.equal(JSON.parse(input.messages.at(-1).content).result, "triggering_filter");
+        return tool({ message_id: requestedId }); // Simulate a call to an unavailable tool.
+      }
+      assert.deepEqual(JSON.parse(input.messages.at(-1).content), { error: "History lookup unavailable" });
+      return complete("SKIP");
+    }
+    if (prompt.message === "Неудачная настройка") {
+      assert.deepEqual(prompt.trigger, { type: "keyword_filter", keyword: "настройка" }, "bare filters remain valid");
+      return { choices: [{ finish_reason: "length", message: { content: null } }] };
+    }
+    return complete(prompt.message.includes("без ответа") ? "SKIP" : "Ответ на фильтр.");
+  }
   if (prompt.reader_hint) return complete(prompt.request.includes("молчи") ? "SKIP" : "Самостоятельный ответ.");
   if (prompt.request === "Проверь историю" && toolsUsed === 0) return tool({ message_id: requestedId });
   if (prompt.request === "Найди шкаф") {
@@ -106,6 +173,8 @@ const mock = createServer(async (req, res) => {
     let result = true;
     if (method === "getMe") result = bot;
     else if (method === "getChatMember") result = { user, status: body.user_id === admin.id ? "administrator" : "member" };
+    else if (method === "getChat") result = { ...group, id: body.chat_id, available_reactions: chatReactions.get(body.chat_id) };
+    else if (method === "setMessageReaction") reactions.push(body);
     else if (method === "sendMessage") {
       result = { message_id: nextId++ };
       sent.push({ ...body, id: result.message_id });
@@ -138,13 +207,27 @@ async function post(path, body) {
 }
 const send = (body) => post("/webhook", body);
 const alarm = (chat = group) => post("/test/memory-alarm", { chatId: chat.id });
+async function assertNextPoll(chat, minutes) {
+  const alarmAt = await post("/test/next-alarm", { chatId: chat.id });
+  const delayMs = alarmAt - Date.now();
+  assert.ok(Math.abs(delayMs - minutes * 60_000) < 10_000, `expected a ${minutes}-minute poll delay, got ${delayMs}ms`);
+}
 function command(text, fields) {
   return send(update(text, { entities: [{ type: "bot_command", offset: 0, length: text.split(" ", 1)[0].length }], ...fields }));
 }
 const settings = (option, fields = {}) => command(`/babblesettings ${option}`, { from: admin, ...fields });
 async function waitFor(predicate) {
-  for (let i = 0; i < 200 && !predicate(); i++) await delay(20);
-  assert.ok(predicate(), "background work did not finish");
+  for (let i = 0; i < 200; i++) {
+    if (await predicate()) return;
+    await delay(20);
+  }
+  assert.fail("background work did not finish");
+}
+async function waitForFilterStatus(fields, pattern) {
+  await waitFor(async () => {
+    await settings("filters", fields);
+    return pattern.test(sent.at(-1).text);
+  });
 }
 function inline({ message }) {
   const { reply_to_message: _, ...parent } = message;
@@ -179,7 +262,7 @@ try {
 
   await settings("memory on");
   assert.ok(sent.at(-1).text.includes(READER));
-  assert.ok(await post("/test/next-alarm", { chatId: group.id }) > Date.now(), "enabling memory schedules a durable alarm");
+  await assertNextPoll(group, 5);
   const late = update("Поздно доставленная реплика", { message_thread_id: 41 });
   const source = update("Слово шкаф означает домашний сервер", { message_thread_id: 8 });
   requestedId = source.message.message_id;
@@ -308,38 +391,77 @@ try {
   const filterGroup = { ...group, id: group.id - 2 };
   await settings("ai", { chat: filterGroup });
   const inFilterGroup = (text, fields = {}) => update(text, { chat: filterGroup, ...fields });
-  await settings("filters add настройка", { chat: filterGroup });
+  await settings(`FILTERS ADD настройка | ${adminContext}`, { chat: filterGroup });
+  assert.ok(sent.at(-1).text.includes(`настройка (админ) — ${adminContext}`));
   const noWake = smartCalls.length;
   await send(inFilterGroup("настройка компьютера"));
   assert.equal(smartCalls.length, noWake, "a filter is idle until proactive memory is enabled");
   await settings("memory proactive", { chat: filterGroup });
-  await send(inFilterGroup("Наблюдаем телескоп"));
+  const beforeReaderSkip = sent.length;
+  await send(inFilterGroup("Лучше молчи, читатель"));
+  await alarm(filterGroup);
+  assert.equal(smartCalls.at(-1).prompt.request, "Лучше молчи, читатель");
+  assert.equal(sent.length, beforeReaderSkip, "a reader wake declined with SKIP still reserves the reader's own budget");
+  const telescope = inFilterGroup("Наблюдаем телескоп");
+  await send(telescope);
   await alarm(filterGroup);
   await settings("filters", { chat: filterGroup });
-  assert.match(sent.at(-1).text, /телескоп \(читатель\)/u);
+  assert.ok(sent.at(-1).text.includes(`телескоп (читатель) — ${telescopeContext}`));
   assert.equal(await command("/babblesettings filters remove телескоп", { chat: filterGroup }), undefined, "only admins manage filters");
   const beforeSkipCalls = smartCalls.length;
   const beforeSkipSend = sent.length;
   await send(inFilterGroup("Смотрю телескопом"));
   await send(inFilterGroup("Телескоп защищён", { has_protected_content: true }));
   assert.equal(smartCalls.length, beforeSkipCalls, "only eligible whole-word matches trigger");
-  const skip = inFilterGroup("Телескоп без ответа");
+  const parent = inFilterGroup("Вчера проверили крепление", { reply_to_message: inline(telescope) });
+  await send(parent);
+  await send(inFilterGroup("Посторонний разговор в той же теме"));
+  const skip = inFilterGroup("Телескоп без ответа", { reply_to_message: inline(parent) });
   await send(skip);
   await waitFor(() => smartCalls.length >= beforeSkipCalls + 1);
-  assert.equal(smartCalls.at(-1).prompt.filter_keyword, "телескоп");
+  const filterPrompt = smartCalls.at(-1).prompt;
+  assert.deepEqual(filterPrompt.trigger, { type: "keyword_filter", keyword: "телескоп", context: telescopeContext });
+  assert.equal(filterPrompt.message, skip.message.text);
+  assert.equal(filterPrompt.reply_to.message_id, parent.message.message_id);
+  assert.deepEqual(filterPrompt.prior_turns.map(({ text }) => text), [telescope.message.text, parent.message.text]);
+  assert.ok(!JSON.stringify(filterPrompt).includes(adminContext), "unmatched filters don't leak into this turn");
   await send({ ...skip, update_id: nextId++ });
   await alarm(filterGroup);
   assert.equal(smartCalls.length, beforeSkipCalls + 1, "a skipped keyword match isn't sent to the chat model again");
   assert.equal(sent.length, beforeSkipSend, "SKIP is never posted to Telegram");
+  await waitForFilterStatus({ chat: filterGroup }, /ИИ решил не отвечать \(SKIP\)/u);
+  await settings("filters test Большой ТЕЛЕСКОП.", { chat: filterGroup });
+  assert.match(sent.at(-1).text, /Совпадение: «телескоп». ИИ не вызывался/u);
+  assert.match(sent.at(-1).text, /проверок 23, ответов 12/u);
+  await settings("filters test телескопом", { chat: filterGroup });
+  assert.match(sent.at(-1).text, /Нет совпадения/u);
+  assert.equal(smartCalls.length, beforeSkipCalls + 1, "probes consume no inference");
 
-  const live = inFilterGroup("ТЕЛЕСКОП пригодился", { message_thread_id: 37 });
+  await send(inFilterGroup("Это отдельный разговор", { message_thread_id: 37 }));
+  const live = inFilterGroup(`${"Подробное сообщение. ".repeat(60)}ТЕЛЕСКОП пригодился`, { message_thread_id: 37 });
+  const beforeLive = sent.length;
   await send(live);
-  await waitFor(() => sent.length > beforeSkipSend);
+  await waitFor(() => sent.length > beforeLive);
+  assert.match(smartCalls.at(-1).prompt.message, /ТЕЛЕСКОП пригодился/u, "look beyond the archive and ordinary prompt truncation");
+  assert.equal(smartCalls.at(-1).prompt.prior_turns, undefined, "a non-reply gets no other messages from its topic");
   assert.equal(sent.at(-1).text, "Ответ на фильтр.");
   assert.equal(sent.at(-1).chat_id, filterGroup.id);
   assert.equal(sent.at(-1).message_thread_id, 37);
   assert.equal(sent.at(-1).reply_parameters.message_id, live.message.message_id);
   assert.equal(sent.at(-1).disable_notification, true);
+  const filteredReply = sent.at(-1);
+  await waitForFilterStatus({ chat: filterGroup }, /ответ отправлен/u);
+  assert.match(sent.at(-1).text, /проверок 22, ответов 11/u);
+  assert.match(sent.at(-1).text, /Пауза после ответа до/u);
+  const continued = (await ask("Уточни свой ответ", {
+    chat: filterGroup, message_thread_id: 37,
+    reply_to_message: { ...inline(live), message_id: filteredReply.id, from: bot, text: filteredReply.text },
+  }))[0];
+  assert.ok(continued.input.messages.some(({ role, content }) => role === "assistant" && content === filteredReply.text));
+  assert.ok(!JSON.stringify(continued.input.messages).includes(telescopeContext), "trigger context isn't retained in turns");
+  const callsDuringCooldown = smartCalls.length;
+  await send(inFilterGroup("Ещё телескоп"));
+  assert.equal(smartCalls.length, callsDuringCooldown, "a live reply starts its own short cooldown");
   // Let the reader see the already matched message before testing a new batch.
   await alarm(filterGroup);
   await send(inFilterGroup("Закрываем тему про телескоп"));
@@ -365,15 +487,89 @@ try {
   await ask("Проверь права на фильтры", fields);
   const beforeModelSkip = { calls: smartCalls.length, sends: sent.length };
   await send(update("Как там обсерватория?", fields));
-  await waitFor(() => smartCalls.length >= beforeModelSkip.calls + 2);
-  assert.equal(lastTool(smartCalls).result, "removed");
+  await waitFor(() => smartCalls.length >= beforeModelSkip.calls + 3);
   assert.equal(readerCalls.length, beforeReader, "the chat model can create a live filter without an alarm");
+  assert.equal(sent.length, beforeModelSkip.sends, "filter checks don't require a public response");
+  await waitForFilterStatus(fields, /ИИ решил не отвечать \(SKIP\)/u);
+  assert.match(sent.at(-1).text, /обсерватория \(чат-модель\)/u, "skipping a match cannot forget the rule");
+  await ask("Сними устаревший фильтр", fields);
   await settings("filters", fields);
-  assert.equal(sent.length, beforeModelSkip.sends + 1, "filter changes don't require a public response");
   assert.doesNotMatch(sent.at(-1).text, /обсерватория/u);
   assert.match(sent.at(-1).text, /настройка \(админ\)/u);
+  await send(update("Неудачная настройка", fields));
+  await waitForFilterStatus(fields, /ошибка Workers AI/u);
+  assert.match(sent.at(-1).text, /настройка \(админ\)/u, "failed inference doesn't delete the rule");
+  const adaptiveGroup = { ...group, id: group.id - 4 };
+  const adaptive = { chat: adaptiveGroup };
+  const read = (text, fields) => send(update(text, { ...adaptive, ...fields }));
+  await settings("ai", adaptive);
+  await settings("memory on", adaptive);
+  await assertNextPoll(adaptiveGroup, 5);
+  await read("Интервал: 9");
+  // Leave messages in the queue after the first bounded batch so changing the interval must replace an earlier alarm.
+  for (let i = 0; i < 65; i++) await read(`Реплика ${i}. ${"Слова про текущие новости. ".repeat(20)}`);
+  await alarm(adaptiveGroup);
+  assert.equal(readerCalls.at(-1).prompt.poll_minutes, 5);
+  await assertNextPoll(adaptiveGroup, 9);
+  await alarm(adaptiveGroup);
+  assert.equal(readerCalls.at(-1).prompt.poll_minutes, 9);
+  await read("Интервал: 1");
+  await alarm(adaptiveGroup);
+  await settings("memory", adaptive);
+  assert.match(sent.at(-1).text, /Интервал читателя: 9 мин/u, "out-of-range changes are ignored");
+  await read("Интервал: 3");
+  await alarm(adaptiveGroup);
+  await read("Реакция на поздравление");
+  await assertNextPoll(adaptiveGroup, 3);
+  await alarm(adaptiveGroup);
+  assert.equal(readerCalls.at(-1).prompt.poll_minutes, 3);
+  assert.deepEqual(readerCalls.at(-1).prompt.reaction_emojis, []);
+  assert.deepEqual(reactions, [], "memory on does not permit reactions");
+
+  await settings("memory proactive", adaptive);
+  const beforeReactions = { sent: sent.length, smart: smartCalls.length };
+  chatReactions.set(adaptiveGroup.id, []);
+  await read("Реакция на поздравление");
+  await alarm(adaptiveGroup);
+  assert.deepEqual(readerCalls.at(-1).prompt.reaction_emojis, [], "Telegram disabled reactions in this chat");
+  assert.deepEqual(reactions, []);
+  chatReactions.set(adaptiveGroup.id, [{ type: "emoji", emoji: "❤" }, { type: "custom_emoji", custom_emoji_id: "123" }]);
+  const oldDate = Math.floor(Date.now() / 1000) - 12 * 60;
+  for (const text of ["Реакция на старое сообщение", "Устаревший вопрос"]) {
+    await read(text, { date: oldDate });
+    await read("Свежая реплика в другом разговоре", { message_thread_id: 37 });
+    await alarm(adaptiveGroup);
+    assert.equal(readerCalls.at(-1).prompt.may_wake, true);
+    assert.deepEqual(readerCalls.at(-1).prompt.messages.map(({ can_engage }) => can_engage), [false, true]);
+  }
+  const protectedReaction = update("Защищённая реплика", { ...adaptive, has_protected_content: true });
+  await send(protectedReaction);
+  requestedId = protectedReaction.message.message_id;
+  await read("Реакция на защищённое");
+  await alarm(adaptiveGroup);
+  await read("Реакция чужим эмодзи");
+  await alarm(adaptiveGroup);
+  assert.deepEqual(reactions, [], "stale messages, protected targets, and unavailable emoji cannot be reacted to");
+  assert.equal(smartCalls.length, beforeReactions.smart, "the reader cannot wake the chat model on an old message");
+
+  const reactable = update("Реакция на поздравление", { ...adaptive, message_thread_id: 37 });
+  await send(reactable);
+  await alarm(adaptiveGroup);
+  assert.deepEqual(readerCalls.at(-1).prompt.reaction_emojis, ["❤"]);
+  assert.deepEqual(reactions, [{ chat_id: adaptiveGroup.id, message_id: reactable.message.message_id, reaction: [{ type: "emoji", emoji: "❤" }] }]);
+  await send({ ...reactable, update_id: nextId++ });
+  await send(update(undefined, { ...adaptive, sticker: {
+    file_id: "sticker-cooldown", file_unique_id: "sticker-cooldown", type: "regular", width: 128, height: 128,
+    is_animated: false, is_video: false,
+  } }));
+  await read("Реакция на второе поздравление");
+  await alarm(adaptiveGroup);
+  assert.deepEqual(readerCalls.at(-1).prompt.reaction_emojis, [], "reactions have their own cooldown");
+  assert.equal(reactions.length, 1);
+  assert.equal(sent.length, beforeReactions.sent, "reactions never send text");
+  assert.equal(smartCalls.length, beforeReactions.smart, "emoji reactions don't invoke the chat model");
   assert.deepEqual(errors, []);
-  console.log("Babble reply chains, keyword filters, memory, and proactive posting tests passed.");
+  console.log("Babble memory, reply chains, keyword filters, adaptive polling, and Telegram reaction tests passed.");
 } finally {
   await worker?.stop();
   await new Promise((resolve) => mock.close(resolve));

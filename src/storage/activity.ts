@@ -1,13 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
 import { TOP_HISTORY_DAYS, TOP_MINIMUMS, TOP_PAGE_SIZE, TOP_WINDOWS, utcDay } from "../activity-view";
 import type { TopOptions } from "../activity-view";
-import { configureBabble, generateGroupBabble, getBabbleMode, trainGroupBabble } from "../babble/storage";
+import { configureBabble, configureBabbleVision, generateGroupBabble, getBabbleMode, trainGroupBabble } from "../babble/storage";
 import type { BabbleReply, BabbleSetting, BabbleSettings } from "../babble/storage";
-import { ChatMemory, READER_INTERVAL_MS } from "../babble/memory";
-import type { FilterAction, FilterTrigger, KeywordAction } from "../babble/filters";
+import { ChatMemory } from "../babble/memory";
+import type { FilterAction, FilterOutcome, FilterTrigger, KeywordAction } from "../babble/filters";
 import type { HistoryQuery, MemoryAction, MemoryContext, MemoryMode } from "../babble/memory";
 import type { HistoryMessage, MemoryInput, ReplyAnchor } from "../babble/thread";
-import { runMemoryAlarm } from "../babble/reader";
+import { babbleReaderModel, runMemoryAlarm } from "../babble/reader";
+import { WEB_READ_BOT_LIMIT, WEB_READ_CHAT_LIMIT } from "../babble/web";
 import type { Env } from "../types";
 
 // Telegram keeps pending updates for at most 24 hours. Keep extra margin for retries.
@@ -23,6 +24,7 @@ const LEADER_ORDERS = [
 ];
 
 type Leader = { name: string; message_count: number };
+type BabbleStatus = BabbleSettings & { memory: MemoryMode; pollMinutes: number };
 
 /** One SQLite-backed counter per Telegram group. */
 export class ChatActivity extends DurableObject<Env> {
@@ -63,8 +65,12 @@ export class ChatActivity extends DurableObject<Env> {
     this.nextPrune = now + PRUNE_INTERVAL;
   }
 
+  private readerAvailable(): boolean {
+    return !!(this.env.AI && babbleReaderModel(this.env.BABBLE_READER_MODEL));
+  }
+
   /** Returns whether this is the first delivery of the message. */
-  async record(messageId: number, userId: number, name: string, sentAt: number, words?: string[], history?: MemoryInput): Promise<{ added: boolean; filter?: FilterTrigger }> {
+  async record(messageId: number, userId: number, name: string, sentAt: number, words?: string[], history?: MemoryInput, fullText?: string): Promise<{ added: boolean; filter?: FilterTrigger }> {
     const { storage } = this.ctx;
     const now = Date.now();
     const today = utcDay(now / 1000);
@@ -99,47 +105,59 @@ export class ChatActivity extends DurableObject<Env> {
       // One model write per sampled message, not one SQLite row per transition.
       // Use the activity dedup transaction so retried messages don't train twice.
       if (words) trainGroupBabble(storage.kv, words);
-      if (history) saved = this.#memory.record(messageId, history, now);
+      if (history) saved = this.#memory.record(messageId, history, now, sentAt > 0 ? sentAt * 1000 : undefined);
       return true;
     });
-    if (saved) await this.#memory.schedule(now + READER_INTERVAL_MS);
-    return { added, filter: added && history ? this.#memory.match(history.text, now) : undefined };
+    if (saved) await this.#memory.scheduleHistory(now, this.readerAvailable()).catch(() => console.warn("Babble memory alarm scheduling failed"));
+    return { added, filter: saved && history ? this.#memory.match(fullText ?? history.text, now) : undefined };
   }
 
-  babbleSettings(setting?: BabbleSetting): BabbleSettings & { memory: MemoryMode } {
+  babbleSettings(setting?: BabbleSetting): BabbleStatus {
     const { storage } = this.ctx;
     return storage.transactionSync(() => {
       const previous = getBabbleMode(storage.kv);
       const settings = configureBabble(storage.kv, setting);
       if (settings.mode !== previous) this.#memory.invalidate();
-      return { ...settings, memory: this.#memory.mode() };
+      return { ...settings, memory: this.#memory.mode(), pollMinutes: this.#memory.readerInterval() };
     });
   }
 
-  async babbleMemorySettings(chatId: number, action?: MemoryAction): Promise<BabbleSettings & { memory: MemoryMode }> {
+  babbleVisionSettings(enabled?: boolean) {
+    return configureBabbleVision(this.ctx.storage.kv, enabled);
+  }
+
+  claimBabbleStickerReaction(id: number, sentAt: number): number | undefined {
+    return configureBabbleVision(this.ctx.storage.kv).vision ? this.#memory.claimStickerReaction(id, sentAt) : undefined;
+  }
+
+  babbleStickerReactionCurrent(revision: number, sentAt: number): boolean {
+    return configureBabbleVision(this.ctx.storage.kv).vision && this.#memory.stickerReactionCurrent(revision, sentAt);
+  }
+
+  async babbleMemorySettings(chatId: number, action?: MemoryAction): Promise<BabbleStatus> {
     const settings = this.ctx.storage.transactionSync(() => {
       const current = configureBabble(this.ctx.storage.kv);
       const memory = action && (action === "off" || action === "clear" || current.mode === "ai")
         ? this.#memory.configure(chatId, action)
         : this.#memory.mode();
-      return { ...current, memory };
+      return { ...current, memory, pollMinutes: this.#memory.readerInterval() };
     });
-    if ((action === "on" || action === "proactive") && settings.mode === "ai") {
-      await this.#memory.schedule(Date.now() + READER_INTERVAL_MS);
+    if ((action === "on" || action === "proactive") && settings.mode === "ai" && this.readerAvailable()) {
+      await this.#memory.scheduleHistory(Date.now(), true);
     }
     return settings;
   }
 
-  babbleMemoryContext(topic: number, beforeId: number, request: string, anchor?: ReplyAnchor): MemoryContext | undefined {
-    return this.#memory.context(topic, beforeId, request, anchor);
+  babbleMemoryContext(topic: number, beforeId: number, request: string, anchor?: ReplyAnchor, replyOnly = false): MemoryContext | undefined {
+    return this.#memory.context(topic, beforeId, request, anchor, replyOnly);
   }
 
   babbleFilters(action?: FilterAction) {
     return this.#memory.filters(action);
   }
 
-  babbleChatFilter(revision: number, action: KeywordAction, evidence: string[]) {
-    return this.#memory.modelFilter(revision, "chat", action, evidence);
+  babbleChatFilter(revision: number, action: KeywordAction, evidence: string[], triggeringKeyword?: string) {
+    return this.#memory.modelFilter(revision, "chat", action, evidence, triggeringKeyword);
   }
 
   claimBabbleFilter(id: number, trigger: FilterTrigger): boolean {
@@ -152,13 +170,17 @@ export class ChatActivity extends DurableObject<Env> {
     return !!this.#memory.current(trigger.revision);
   }
 
+  finishBabbleFilter(id: number, outcome: FilterOutcome): void {
+    this.#memory.finishFilter(id, outcome);
+  }
+
   async rememberBabbleTurns(revision: number, turns: HistoryMessage[]): Promise<void> {
     if (!this.#memory.current(revision)) return;
     const now = Date.now();
     for (const { message_id: id, ...turn } of turns) {
       if (Number.isSafeInteger(id) && id > 0) this.#memory.record(id, turn, now);
     }
-    await this.#memory.schedule(now + READER_INTERVAL_MS);
+    await this.#memory.scheduleHistory(now, false);
   }
 
   babbleHistory(revision: number, query: HistoryQuery): HistoryMessage[] {
@@ -175,6 +197,18 @@ export class ChatActivity extends DurableObject<Env> {
 
   babbleReply(question: string): BabbleReply {
     return generateGroupBabble(this.ctx.storage.kv, question);
+  }
+
+  claimBabbleWebRead(scope: "group" | "private" | "bot"): "allowed" | "mode" | "limit" {
+    const { kv } = this.ctx.storage;
+    if (scope === "group" && getBabbleMode(kv) !== "ai") return "mode";
+    const key = "babble:web:daily:v1";
+    const day = utcDay();
+    const previous = kv.get<{ day: number; count: number }>(key);
+    const count = previous?.day === day ? previous.count : 0;
+    if (count >= (scope === "bot" ? WEB_READ_BOT_LIMIT : WEB_READ_CHAT_LIMIT)) return "limit";
+    kv.put(key, { day, count: count + 1 });
+    return "allowed";
   }
 
   claimPrivateBabble(messageId: number): boolean {

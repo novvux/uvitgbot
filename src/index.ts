@@ -5,7 +5,8 @@ import type { BotContext } from "./commands/types";
 import { commandIndex, registerCommands } from "./commands";
 import { replyBabble } from "./babble/command";
 import { trainingWords } from "./babble/markov";
-import { memoryInput } from "./babble/thread";
+import { queueStickerReaction } from "./babble/reactions";
+import { HISTORY_TEXT_LIMIT, memoryInput } from "./babble/thread";
 import type { FilterTrigger } from "./babble/filters";
 import { TOP_CALLBACK_PREFIX, handleTopCallback } from "./commands/top";
 import { handleSetup } from "./setup";
@@ -26,6 +27,15 @@ function commandName(message?: Message) {
 
   // grammY still checks whether an optional @bot_username belongs to this bot.
   return message.text.slice(1, entity.length).split("@", 1)[0];
+}
+
+// grammY routes text commands, not commands in media captions. Only /babble can opt a photo in here.
+function photoCommand(message?: Message) {
+  // A forwarded caption may contain someone else's command; require a new reply instead.
+  if (!message?.photo?.length || message.forward_origin || message.text !== undefined || !message.caption) return;
+  const token = /^\/babble(?:@([A-Za-z0-9_]+))?(?=\s|$)/u.exec(message.caption);
+  if (!token) return;
+  return { username: token[1]?.toLowerCase(), args: message.caption.slice(token[0].length).trim() };
 }
 
 // When identity isn't cached, only check whether the message could address us.
@@ -85,7 +95,8 @@ export default {
 
     const message = update?.message;
     const from = message?.from;
-    const requestedCommand = commandName(message ?? update?.channel_post);
+    const photoRequest = photoCommand(message);
+    const requestedCommand = photoRequest ? "babble" : commandName(message ?? update?.channel_post);
     const command = requestedCommand === undefined ? undefined : commandIndex.get(requestedCommand);
     const topCallback = update?.callback_query?.data?.startsWith(TOP_CALLBACK_PREFIX) === true;
     const babbleCommand = command?.name === "babble" || command?.name === "babblesettings";
@@ -102,8 +113,10 @@ export default {
         !message.has_protected_content ? trainingWords(message.text) : undefined;
       try {
         const history = requestedCommand === undefined ? memoryInput(message) : undefined;
+        const text = message.text ?? message.caption;
+        const fullText = history && text && text.length > HISTORY_TEXT_LIMIT ? text : undefined;
         const result = await env.CHAT_ACTIVITY.getByName(String(message.chat.id))
-          .record(message.message_id, from.id, name, message.date, words, history);
+          .record(message.message_id, from.id, name, message.date, words, history, fullText);
         newGroupMessage = result.added;
         filter = env.AI ? result.filter : undefined;
       } catch (err) {
@@ -114,6 +127,11 @@ export default {
     }
 
     if (babbleCommand && newGroupMessage === false) return new Response();
+    if (!command && !topCallback && message?.sticker) {
+      // Stickers never trigger automatic text replies, including as replies to the bot.
+      if (newGroupMessage) await queueStickerReaction(message, env, execution);
+      return new Response();
+    }
 
     const cache = cachedBotInfo;
     const botInfo = cache && cache.token === env.BOT_TOKEN && cache.apiRoot === env.TELEGRAM_API_ROOT
@@ -137,6 +155,12 @@ export default {
     if (topCallback) {
       bot.catch((err) => console.error("activity dashboard error:", err.error));
       bot.on("callback_query:data", (ctx) => handleTopCallback(ctx, env));
+    } else if (photoRequest) {
+      bot.on("message", async (ctx) => {
+        if (!photoRequest.username || photoRequest.username === ctx.me.username.toLowerCase()) {
+          await replyBabble(ctx, env, photoRequest.args);
+        }
+      });
     } else if (command) registerCommands(bot, env);
     else bot.on("message", async (ctx) => {
       if (addressesBot(ctx.message, ctx.me)) await replyBabble(ctx, env);

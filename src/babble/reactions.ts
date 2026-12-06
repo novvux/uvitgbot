@@ -1,0 +1,82 @@
+import { Api, GrammyError } from "grammy";
+import type { Message, ReactionTypeEmoji } from "grammy/types";
+import type { BotContext } from "../commands/types";
+import type { Env } from "../types";
+import { babbleAiFailure, babbleAiModel, babbleAiText, generateBabbleReaction, supportsBabbleVision } from "./ai";
+import { safeParent } from "./thread";
+import { BabbleVisionError, babbleMedia, loadBabbleImage, viewableUserMessage } from "./vision";
+
+export type ReactionEmoji = ReactionTypeEmoji["emoji"];
+const DEFAULT_REACTIONS: readonly ReactionEmoji[] = ["👍", "❤", "🔥", "👏", "🎉", "🤣", "🤔", "😢", "😱", "🙏", "👀", "🤝"];
+
+export function matchReactionEmoji(text: string | undefined, allowed: readonly ReactionEmoji[]): ReactionEmoji | undefined {
+  const proposed = text?.trim().replace(/\ufe0f/gu, "");
+  return proposed ? allowed.find((emoji) => emoji.replace(/\ufe0f/gu, "") === proposed) : undefined;
+}
+
+export async function availableReactions(api: Api, chatId: number): Promise<readonly ReactionEmoji[]> {
+  try {
+    const { available_reactions } = await api.getChat(chatId);
+    return available_reactions?.flatMap((entry) => entry.type === "emoji" ? [entry.emoji] : []) ?? DEFAULT_REACTIONS;
+  } catch (error) {
+    console.warn("Babble reaction settings unavailable", { code: error instanceof GrammyError ? error.error_code : undefined });
+    return [];
+  }
+}
+
+export async function setBabbleReaction(api: Api, chatId: number, messageId: number, emoji: ReactionEmoji): Promise<void> {
+  try {
+    await api.setMessageReaction(chatId, messageId, [{ type: "emoji", emoji }]);
+  } catch (error) {
+    // Telegram may reject reactions after settings change or a message is deleted. Never post a text fallback.
+    console.warn("Babble reaction delivery failed", { code: error instanceof GrammyError ? error.error_code : undefined });
+  }
+}
+
+async function reactToMessage(env: Env, target: Message, enabled: () => Promise<boolean>): Promise<void> {
+  const ai = env.AI;
+  const model = babbleAiModel(env.BABBLE_AI_MODEL);
+  const media = babbleMedia(target);
+  const text = babbleAiText(target.text ?? target.caption);
+  if (!ai || !model || (media ? !supportsBabbleVision(model) : !text)) return;
+  try {
+    if (!await enabled()) return;
+    const api = new Api(env.BOT_TOKEN, { apiRoot: env.TELEGRAM_API_ROOT, timeoutSeconds: 5 });
+    const allowed = await availableReactions(api, target.chat.id);
+    if (!allowed.length || !await enabled()) return;
+    const image = media && { url: await loadBabbleImage(api, env, media), kind: media.kind };
+    if (image && !await enabled()) return;
+    const emoji = matchReactionEmoji(await generateBabbleReaction(ai, model, text, allowed, image), allowed);
+    if (emoji && await enabled()) await setBabbleReaction(api, target.chat.id, target.message_id, emoji);
+  } catch (error) {
+    console.warn("Babble reaction inference unavailable", error instanceof BabbleVisionError
+      ? { reason: error.reason } : babbleAiFailure(error));
+  }
+}
+
+export async function replyBabbleReaction(ctx: BotContext, env: Env): Promise<void> {
+  const msg = ctx.msg;
+  if (!msg?.text || msg.forward_origin || msg.via_bot || msg.has_protected_content) return;
+  const target = safeParent(msg);
+  if (!target || !viewableUserMessage(target)) return;
+  const activity = env.CHAT_ACTIVITY.getByName(String(msg.chat.id));
+  const privateChat = msg.chat.type === "private";
+  if (privateChat && !await activity.claimPrivateBabble(msg.message_id)) return;
+  const media = babbleMedia(target);
+  ctx.defer(reactToMessage(env, target, async () => {
+    if (privateChat) return true;
+    const settings = await activity.babbleVisionSettings();
+    return settings.mode === "ai" && (!media || settings.vision);
+  }));
+}
+
+export async function queueStickerReaction(message: Message, env: Env, execution: ExecutionContext): Promise<void> {
+  if (!message.sticker || message.forward_origin || !viewableUserMessage(message) ||
+      !env.AI || !supportsBabbleVision(babbleAiModel(env.BABBLE_AI_MODEL))) return;
+  const activity = env.CHAT_ACTIVITY.getByName(String(message.chat.id));
+  const sentAt = message.date * 1000;
+  // Reserve before acknowledging the update, so later opt-ins cannot pick up older stickers.
+  const revision = await activity.claimBabbleStickerReaction(message.message_id, sentAt);
+  if (revision === undefined) return;
+  execution.waitUntil(reactToMessage(env, message, () => activity.babbleStickerReactionCurrent(revision, sentAt)));
+}

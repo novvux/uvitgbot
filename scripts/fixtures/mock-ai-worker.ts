@@ -5,6 +5,17 @@ import type { Env } from "../../src/types";
 
 export { DailyPhoto } from "../../src/index";
 
+// Only the test worker rewrites the fixed GitHub origin. Production always uses HTTPS to GitHub.
+const fetchUpstream = globalThis.fetch;
+let githubMockOrigin: string | undefined;
+globalThis.fetch = (input, init) => {
+  if (typeof input === "string" && input.startsWith("https://raw.githubusercontent.com/")) {
+    if (!githubMockOrigin) throw new Error("Missing GitHub mock");
+    return fetchUpstream(`${githubMockOrigin}/test/github${new URL(input).pathname}`, init);
+  }
+  return fetchUpstream(input, init);
+};
+
 function mockAi(env: Env): Ai {
   return {
     async run(model: string, input: unknown) {
@@ -39,6 +50,7 @@ export class ChatActivity extends AppChatActivity {
       ALTER TABLE babble_history DROP COLUMN kind;
       ALTER TABLE babble_history DROP COLUMN reply_to_id;
       ALTER TABLE babble_history DROP COLUMN author_id;
+      ALTER TABLE babble_history DROP COLUMN sent_at;
     `);
     new ChatMemory(storage);
   }
@@ -73,11 +85,12 @@ export default {
       else await activity.expireTestHistory();
       return new Response();
     }
+    githubMockOrigin = env.TELEGRAM_API_ROOT;
     const setup = request.headers.get("x-test-ai-setup");
     return worker.fetch(request, {
       ...env,
       AI: setup === "missing" ? undefined : mockAi(env),
-      BABBLE_AI_MODEL: setup === "disabled" ? "off" : env.BABBLE_AI_MODEL,
+      BABBLE_AI_MODEL: setup === "disabled" ? "off" : setup === "text-only" ? "@cf/meta/llama-3.2-3b-instruct" : env.BABBLE_AI_MODEL,
     }, execution);
   },
 };

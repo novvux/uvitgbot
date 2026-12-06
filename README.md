@@ -99,10 +99,11 @@ notice; automatic triggers stay quiet. Neither case invokes AI.
 
 #### Workers AI
 
-Without memory, the model sees only the current request and the replied-to
-text or caption, up to 800 characters each. Workers AI doesn't receive protected
-text or media. Tell participants before enabling `ai` in a group.
-The bot has no cooldown or daily cap on solicited replies; [Cloudflare's Workers
+Without memory, a text request includes only the current request and the
+replied-to text or caption, up to 800 characters each. Protected text and
+protected photos are never sent to AI. Tell participants before enabling `ai`
+in a group.
+The bot has no cooldown or daily cap on ordinary solicited replies; [Cloudflare's Workers
 AI Free quota](https://developers.cloudflare.com/workers-ai/platform/pricing/)
 still applies. Inference failures never cause a switch to Markov.
 
@@ -114,6 +115,73 @@ isn't responding, check `/babblesettings status` and `npx wrangler tail --env=""
 Inference failure logs include the model and error category, not the prompt or
 reply.
 
+#### Reading public GitHub files
+
+Send a text command such as:
+
+```text
+/babble web https://github.com/octocat/Hello-World/blob/master/README Что в этом файле?
+```
+
+This works in private chats and in groups using `ai`. Use a GitHub `blob` link
+or a `raw.githubusercontent.com` file link. A question is optional. There is
+no web search, link following, or background browsing. A command makes at
+most one anonymous HTTPS GET, without redirects, and reads at most the first
+12 KiB of UTF-8 text with a five-second deadline. The reply links to the source
+and indicates if only the beginning was read. Links with query parameters,
+private files, and binary downloads aren't supported.
+
+Each chat can make 12 attempts per UTC day, and this bot can make 60 total,
+including failed downloads. Ordinary `/babble` replies don't use this limit.
+Only the file URL goes to GitHub. The question and file excerpt go to the AI
+without quotes, photos, chat history, or tools, and the web turn isn't saved
+to memory. Inference still uses the account's shared Workers AI quota.
+
+#### Photo and sticker vision
+
+Vision is on by default in private chats and groups already using `ai`
+mode with the default Gemma 4 model. Put `/babble` at the start of a photo's
+caption, or reply directly to a Telegram photo with `/babble`. This includes
+forwarded photos: reply to the forward, since commands in inherited captions
+don't trigger vision. Add a question after the command, for example
+`/babble Что написано на фото?`. An
+admin can check `/babblesettings vision` or turn it off with `/babblesettings
+vision off`. The setting is separate from memory.
+
+Only the photo on the command itself or in its immediate reply target can be
+analyzed. If both have photos, the bot uses only the one on the command. It
+never looks for photos in older replies, albums, or stored history. It downloads
+one JPEG or PNG Telegram preview, up to 1280 pixels on either edge and 512 KiB,
+and sends it to Gemma for one completion. It doesn’t download
+unsolicited photos or inspect photos from filter matches, background reading,
+or ordinary mentions. Protected photos, videos, and photos sent
+as files aren’t analyzed. The bot doesn’t save the image, its file ID, or its
+vision answer to memory. An ordinary photo caption can still be retained as
+text if group memory is enabled. Vision uses the same Workers AI quota as text.
+
+Reply to a sticker with `/babble Опиши стикер` to ask about its image. The bot
+uses one still preview in JPEG, PNG, or WebP. It can read a static sticker
+without a thumbnail; animated and video stickers need a Telegram thumbnail,
+and the bot does not analyze their motion. Protected stickers are never loaded,
+and the sticker image, file ID, and vision answer aren't saved to memory.
+
+Reply to a user's message with `/babble react` to request a native Telegram
+emoji reaction instead of a text reply. A bare `/babble` reply to a sticker
+also requests a reaction. These commands work in DMs and in `ai` groups;
+reactions to photos or stickers require vision. The bot uses only standard
+emoji allowed by the chat and stays silent if a reaction is unsuitable,
+disabled, or rejected.
+
+In groups with `ai`, `vision on`, and `memory proactive`, the bot can also
+visually assess fresh, non-forwarded stickers as they arrive. It may react on
+the sticker itself or do nothing; it never sends a text reply to an unsolicited
+sticker. Each assessment reserves one slot in the shared automatic reaction
+budget (one every five minutes and 12 per UTC day), even if it doesn't react.
+DMs and groups without proactive memory don't analyze unsolicited stickers.
+Photos still require an explicit command. Use `/babblesettings vision off` to
+stop sticker and photo vision, or `/babblesettings memory on` to keep vision
+available only on request.
+
 #### Workers AI memory
 
 Memory is **off by default**. Notify participants before enabling it: the
@@ -123,10 +191,10 @@ bot. A group admin can choose one of the following in `ai` mode:
 | Command | Behavior |
 |---|---|
 | `/babblesettings memory on` | Archive new messages and extract notes; reply only to normal Babble triggers |
-| `/babblesettings memory proactive` | Also let the models manage keyword filters and let the bot reply without a command |
+| `/babblesettings memory proactive` | Also let the bot manage keyword filters, reply, or react with emoji without a command |
 | `/babblesettings memory off` | Pause collection, reading, proactive posts, and history lookup |
 | `/babblesettings memory clear` | Delete stored history, notes, and keyword filters without changing the mode |
-| `/babblesettings memory` | Show the setting and both model IDs |
+| `/babblesettings memory` | Show the mode, models, and current reader interval |
 
 The bot retains up to 500 characters per eligible message for **24 hours** in
 the existing per-group SQLite Durable Object. It can't fetch messages from
@@ -136,15 +204,27 @@ turns, but aren't processed by the background reader. Other bot messages and
 commands aren't archived. To receive ordinary group messages, the bot must be
 an admin or have privacy mode disabled in @BotFather.
 
-Every 20 minutes while there's work, a Durable Object alarm sends a bounded
-batch of new messages to `@cf/zai-org/glm-4.7-flash`. It extracts sourced notes
-about slang, jokes, decisions, and group projects, not personal profiles. Notes
-expire after **30 days** and stay in the same group's SQLite object. The reader
-has its own batch cap of 72 per UTC day to leave quota for replies; both models
-still share Cloudflare's account quota. On a busy day not every message will be
-summarized, but eligible text is still searchable while retained. Set `BABBLE_READER_MODEL` in the
-production Wrangler `vars` to override the reader, or `off` to keep recent
-history without background inference.
+A Durable Object alarm sends a bounded batch of unread messages to
+`@cf/zai-org/glm-4.7-flash` after about **5 minutes** by default. The reader can
+adjust the interval for its group to **2–20 minutes** to make active discussions
+more timely or save quota in quiet chats. It doesn't call AI when there's
+nothing new to read. It extracts sourced notes about slang, jokes, decisions, and
+group projects, not personal profiles. Notes expire after **30 days** and stay
+in the same group's SQLite object. There are at most **288 batches per group per
+UTC day**; both models still share the account's free Workers AI quota, so that
+quota can run out sooner. On a busy day not every message will be summarized,
+but eligible text is still searchable while retained. Set `BABBLE_READER_MODEL`
+in the production Wrangler `vars` to override the reader, or `off` to keep
+recent history without background inference.
+
+In `memory proactive`, the reader can choose to prompt a text reply, add one
+native Telegram emoji reaction instead, or do nothing. It can act only on a
+message sent in the last **7 minutes**, even if older messages have just arrived
+or are still being summarized. Reactions use standard emojis allowed by the
+group, with at most one every 5 minutes and 12 per UTC day. This is separate
+from the reader's existing reply budget (one per hour, six per UTC day), but
+shared with visual sticker reactions. If a reaction is not allowed or delivery
+fails, the bot doesn't post a text fallback.
 
 On replies, the chat model gets up to **eight preceding messages from the actual
 reply chain**, in order. Previous replies from this bot go in with the actual
@@ -161,23 +241,36 @@ the group. This requires a chat model that supports function calling.
 
 With `ai` and `memory proactive` enabled, admins can use:
 
-- `/babblesettings filters` to list current keyword filters.
-- `/babblesettings filters add домашний сервер` to watch a word or short phrase.
+- `/babblesettings filters` to list filters, remaining UTC-day budget, and the latest live evaluation outcome.
+- `/babblesettings filters test домашний сервер опять завис` to check for a match without calling AI.
+- `/babblesettings filters add домашний сервер | Помочь с обслуживанием сервера группы`
+  to watch a word or phrase with optional context. Adding it again with `|` and
+  no context clears the explanation.
 - `/babblesettings filters remove домашний сервер` or `/babblesettings filters clear` to remove them.
 
 Both the chat model and the batch reader can use `filter_add` and `filter_remove`
-without an admin command. They can add phrases they observed and manage
-model-created filters, but cannot change admin-owned filters. Model filters
-expire after 24 hours unless renewed; admin filters don't expire. Each group can
-keep up to 12 filters.
-The Worker checks them on each eligible message as it arrives; matching is
-case-insensitive and uses whole words. It doesn't call AI on non-matches.
-The chat model can return `SKIP` for any filter match, which sends nothing and
-prevents the reader from retrying that message later. Filter evaluations are
-limited to 24 per group per UTC day. Proactive posts share the existing one-per-hour
-and six-per-day limits, are silent, and stay in the source topic. Normal Babble
-commands, direct bot replies, and mentions take precedence and don't use the
-filter budget. Switching away from AI or setting `memory off` pauses filters.
+without an admin command. They can add phrases they observed and remove their
+own obsolete filters, but can't change another model's or an admin's filters.
+Filters do not expire. Existing filters that haven't expired yet are carried
+over; re-add any that already expired. Each group can keep up to 12 filters.
+
+The Worker checks the full eligible message as it arrives, even if the keyword
+is past the archived 500-character excerpt. Matching ignores case and uses
+whole words or phrases, so `телескоп` won't match `телескопом`. The chat model
+gets the matched keyword and its optional context (up to 160 characters) as
+separate trigger metadata, not as a message or remembered fact. A live check
+sees the matching message and its reply chain, not unrelated recent messages,
+notes, other filters, or history search. The model can return `SKIP`, which
+sends nothing, keeps the filter, and prevents a later reader retry of the same
+message. The group gets up to 24 live evaluations and 12 live replies per UTC
+day; replies are spaced at least one minute apart.
+The batch reader has a separate wake budget and cannot use up the live filter
+budget. All of these replies are silent and stay in the source topic.
+
+Normal Babble commands, direct replies to the bot, and mentions take priority
+and don't use the filter budget. Filters pause outside `ai` + `memory proactive`.
+If `filters test` matches but actual messages never reach the bot, check that
+it is a group admin or that privacy mode is disabled in @BotFather.
 
 ## Adding a new command
 

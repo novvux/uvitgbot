@@ -12,6 +12,7 @@ export type HistoryMessage = MemoryInput & { message_id: number };
 // null means Telegram indicated a reply, but its parent isn't safe to use.
 export type ReplyAnchor = { id: number; inline?: HistoryMessage } | null;
 export const REPLY_CHAIN_LIMIT = 8;
+export const HISTORY_TEXT_LIMIT = 500;
 
 const PRIVATE_ENTITY = new Set(["url", "text_link", "email", "phone_number", "code", "pre", "spoiler"]);
 export const PRIVATE_TEXT = /https?:\/\/|tg:\/\/|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\d(?:[ ()-]*\d){8,}/iu;
@@ -45,7 +46,7 @@ export function memoryInput(message: Message, prompt?: string): MemoryInput | un
   if (entities?.some(({ type, offset }) => PRIVATE_ENTITY.has(type) || (type === "bot_command" && (prompt === undefined || offset !== 0)))) return;
   const raw = prompt ?? message.text ?? message.caption;
   if (!raw || PRIVATE_TEXT.test(raw)) return;
-  const text = scrub(raw).slice(0, 500);
+  const text = scrub(raw).slice(0, HISTORY_TEXT_LIMIT);
   if (text) return {
     topic: topicOf(message), ...speakerOf(message), text, reply_to_id: parentId(message),
     kind: prompt === undefined ? (message.from?.is_bot ? "bot" : "user") : "prompt",
@@ -68,6 +69,6 @@ export function quotedTurn(message: Message, text: string, ownBotId: number): Hi
 }
 
 export function assistantTurn(topic: number, replyTo: number, answer: string): MemoryInput | undefined {
-  const text = scrub(answer).slice(0, 500);
+  const text = scrub(answer).slice(0, HISTORY_TEXT_LIMIT);
   if (text && !PRIVATE_TEXT.test(text)) return { topic, author: "Бот", author_id: null, text, reply_to_id: replyTo, kind: "bot" };
 }

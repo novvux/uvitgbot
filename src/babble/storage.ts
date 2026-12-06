@@ -3,12 +3,13 @@ import type { BabbleModel } from "./markov";
 
 export type BabbleMode = "markov" | "ai" | "off";
 export type BabbleSetting = BabbleMode | "reset";
-export type BabbleSettings = { mode: BabbleMode; samples: number };
+export type BabbleSettings = { mode: BabbleMode; samples: number; vision: boolean };
 export type BabbleReply = { mode: "markov"; samples: number; text?: string } | { mode: "ai" | "off" };
 
 type Store = DurableObjectStorage["kv"];
 type Recent = { fingerprint: number };
 const MODE_KEY = "babble:mode:v2";
+const VISION_KEY = "babble:vision:v1";
 const MODEL_KEY = "babble:v1";
 const RECENT_KEY = "babble:recent:v1";
 const LEGACY_AI_MODE_KEY = "babble:ai:mode:v1";
@@ -24,6 +25,13 @@ export function getBabbleMode(kv: Store): BabbleMode {
   return migrated;
 }
 
+const visionSetting = (kv: Store) => kv.get<boolean>(VISION_KEY) ?? true;
+
+export function configureBabbleVision(kv: Store, enabled?: boolean): { mode: BabbleMode; vision: boolean } {
+  if (enabled !== undefined) kv.put(VISION_KEY, enabled);
+  return { mode: getBabbleMode(kv), vision: visionSetting(kv) };
+}
+
 export function configureBabble(kv: Store, setting?: BabbleSetting): BabbleSettings {
   let mode = getBabbleMode(kv);
   if (setting === "reset") {
@@ -33,7 +41,8 @@ export function configureBabble(kv: Store, setting?: BabbleSetting): BabbleSetti
     mode = setting;
     kv.put(MODE_KEY, mode);
   }
-  return { mode, samples: mode === "markov" ? kv.get<BabbleModel>(MODEL_KEY)?.examples ?? 0 : 0 };
+  return { mode, samples: mode === "markov" ? kv.get<BabbleModel>(MODEL_KEY)?.examples ?? 0 : 0,
+    vision: visionSetting(kv) };
 }
 
 export function trainGroupBabble(kv: Store, words: string[]): void {
