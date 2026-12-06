@@ -123,16 +123,18 @@ bot. A group admin can choose one of the following in `ai` mode:
 | Command | Behavior |
 |---|---|
 | `/babblesettings memory on` | Archive new messages and extract notes; reply only to normal Babble triggers |
-| `/babblesettings memory proactive` | Also let the reader ask the chat model to post without a command |
+| `/babblesettings memory proactive` | Also let the models manage keyword filters and let the bot reply without a command |
 | `/babblesettings memory off` | Pause collection, reading, proactive posts, and history lookup |
-| `/babblesettings memory clear` | Delete stored history and notes immediately without changing the setting |
+| `/babblesettings memory clear` | Delete stored history, notes, and keyword filters without changing the mode |
 | `/babblesettings memory` | Show the setting and both model IDs |
 
 The bot retains up to 500 characters per eligible message for **24 hours** in
 the existing per-group SQLite Durable Object. It can't fetch messages from
-before opt-in. Protected text, forwards, bot messages, commands, links, code,
-and contact-like messages are excluded. To receive ordinary group messages,
-the bot must be an admin or have privacy mode disabled in @BotFather.
+before opt-in. Protected text, forwards, links, code, and contact-like messages
+are excluded. AI replies and their `/babble` prompts are saved as conversation
+turns, but aren't processed by the background reader. Other bot messages and
+commands aren't archived. To receive ordinary group messages, the bot must be
+an admin or have privacy mode disabled in @BotFather.
 
 Every 20 minutes while there's work, a Durable Object alarm sends a bounded
 batch of new messages to `@cf/zai-org/glm-4.7-flash`. It extracts sourced notes
@@ -144,14 +146,38 @@ summarized, but eligible text is still searchable while retained. Set `BABBLE_RE
 production Wrangler `vars` to override the reader, or `off` to keep recent
 history without background inference.
 
-The chat model receives a few recent messages from the same topic and relevant
-notes. It can use `chat_history` to search, page backward, or fetch an exact
-message ID anywhere **in that group**, within the retention window. This
-requires a chat model supporting function calling. Proactive requests can only
-produce a silent reply in the source message's group/topic, at most once an
-hour and six times per UTC day. The chat model can decline. Switching away from
-AI pauses memory; `/babblesettings memory clear` removes it rather than waiting
-for expiration.
+On replies, the chat model gets up to **eight preceding messages from the actual
+reply chain**, in order. Previous replies from this bot go in with the actual
+`assistant` role; other participants have distinct speaker labels even if they
+share a display name. Telegram sender IDs used to assign the labels stay in the
+short-lived archive, not in the AI requests. It doesn't use unrelated recent
+messages as conversation turns. If a link is missing (for example, from before
+the upgrade), the chain stops; Telegram still supplies the immediate quote.
+For messages outside a reply chain it gets a few recent messages from the same
+topic. It can also use `chat_history` to search or fetch retained text within
+the group. This requires a chat model that supports function calling.
+
+#### Live keyword filters
+
+With `ai` and `memory proactive` enabled, admins can use:
+
+- `/babblesettings filters` to list current keyword filters.
+- `/babblesettings filters add домашний сервер` to watch a word or short phrase.
+- `/babblesettings filters remove домашний сервер` or `/babblesettings filters clear` to remove them.
+
+Both the chat model and the batch reader can use `filter_add` and `filter_remove`
+without an admin command. They can add phrases they observed and manage
+model-created filters, but cannot change admin-owned filters. Model filters
+expire after 24 hours unless renewed; admin filters don't expire. Each group can
+keep up to 12 filters.
+The Worker checks them on each eligible message as it arrives; matching is
+case-insensitive and uses whole words. It doesn't call AI on non-matches.
+The chat model can return `SKIP` for any filter match, which sends nothing and
+prevents the reader from retrying that message later. Filter evaluations are
+limited to 24 per group per UTC day. Proactive posts share the existing one-per-hour
+and six-per-day limits, are silent, and stay in the source topic. Normal Babble
+commands, direct bot replies, and mentions take precedence and don't use the
+filter budget. Switching away from AI or setting `memory off` pauses filters.
 
 ## Adding a new command
 

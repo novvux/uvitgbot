@@ -1,5 +1,8 @@
-import type { Message } from "grammy/types";
 import { getBabbleMode } from "./storage";
+import { editFilter, listFilters, matchesKeyword, matchFilter, normalizeKeyword } from "./filters";
+import type { FilterAction, FilterResult, FilterTrigger, KeywordAction, KeywordFilter } from "./filters";
+import { PRIVATE_TEXT, REPLY_CHAIN_LIMIT, scrub } from "./thread";
+import type { HistoryMessage, MemoryInput, ReplyAnchor } from "./thread";
 
 export const HISTORY_TTL_MS = 24 * 60 * 60 * 1000;
 export const NOTE_TTL_MS = 30 * HISTORY_TTL_MS;
@@ -12,46 +15,28 @@ const MAX_NOTES = 200;
 const MAX_WAKE_AGE_MS = 45 * 60 * 1000;
 const MIN_WAKE_INTERVAL_MS = 60 * 60 * 1000;
 const MAX_WAKES_PER_DAY = 6;
+const MAX_FILTER_CHECKS_PER_DAY = 24;
 
 export type MemoryMode = "off" | "on" | "proactive";
 export type MemoryAction = MemoryMode | "clear";
-export type MemoryInput = { topic: number; author: string; text: string };
-export type HistoryMessage = MemoryInput & { message_id: number };
 export type HistoryQuery = { message_id?: number; before_id?: number; query?: string };
-export type MemoryContext = { revision: number; recent: HistoryMessage[]; notes: string[] };
+export type MemoryContext = { revision: number; recent: HistoryMessage[]; chain?: HistoryMessage[]; notes: string[]; filters?: KeywordFilter[] };
 export type MemoryNote = { key: string; text: string; source_id: number };
 export type ReaderResult = { notes: MemoryNote[]; wake?: { message_id: number; reason: string } };
 
 type Row = HistoryMessage & { saved_at: number };
 type State = { mode: MemoryMode; chatId: number; revision: number };
 type Cursor = { time: number; id: number };
-type Daily = { day: number; batches: number; wakes: number; lastWake?: number };
+type Daily = { day: number; batches: number; wakes: number; lastWake?: number; filterChecks?: number; filteredIds?: number[] };
 export type ReaderBatch = { state: State; messages: Row[]; mayWake: boolean };
 
 const STATE = "babble:memory:state:v1";
 const CURSOR = "babble:memory:cursor:v1";
 const DAILY = "babble:memory:daily:v1";
 
-const PRIVATE_ENTITY = new Set(["url", "text_link", "email", "phone_number", "code", "pre", "spoiler"]);
-const PRIVATE_TEXT = /https?:\/\/|tg:\/\/|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\d(?:[ ()-]*\d){8,}/iu;
-const scrub = (text: string) => text.replace(/[\s\x00-\x1f]+/gu, " ").trim();
 const normalize = (text: string) => text.toLowerCase().replace(/ё/gu, "е");
-
-export function memoryInput(message: Message): MemoryInput | undefined {
-  if (message.has_protected_content || message.forward_origin || message.via_bot) return;
-  const entities = message.text === undefined ? message.caption_entities : message.entities;
-  if (entities?.some(({ type }) => PRIVATE_ENTITY.has(type) || type === "bot_command")) return;
-  const raw = message.text ?? message.caption;
-  if (!raw || PRIVATE_TEXT.test(raw)) return;
-  const text = scrub(raw).slice(0, 500);
-  if (text) return {
-    topic: message.is_topic_message ? (message.message_thread_id ?? 0) : 0,
-    author: scrub(message.from?.first_name ?? "").slice(0, 60), text,
-  };
-}
-
 const dayFor = (now: number) => Math.floor(now / HISTORY_TTL_MS);
-const messageColumns = "message_id, topic, author, text";
+const messageColumns = "message_id, topic, author, author_id, text, reply_to_id, kind";
 
 export class ChatMemory {
   private storage: DurableObjectStorage;
@@ -61,8 +46,9 @@ export class ChatMemory {
     this.storage = storage;
     storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS babble_history (
-        message_id INTEGER PRIMARY KEY, topic INTEGER NOT NULL, author TEXT NOT NULL,
-        text TEXT NOT NULL, search TEXT NOT NULL, saved_at INTEGER NOT NULL
+        message_id INTEGER PRIMARY KEY, topic INTEGER NOT NULL, author TEXT NOT NULL, author_id INTEGER,
+        text TEXT NOT NULL, search TEXT NOT NULL, saved_at INTEGER NOT NULL,
+        reply_to_id INTEGER, kind TEXT NOT NULL DEFAULT 'user'
       );
       CREATE TABLE IF NOT EXISTS babble_notes (
         topic INTEGER NOT NULL, key TEXT NOT NULL, text TEXT NOT NULL,
@@ -70,6 +56,10 @@ export class ChatMemory {
         PRIMARY KEY (topic, key)
       ) WITHOUT ROWID;
     `);
+    const columns = new Set(storage.sql.exec<{ name: string }>("PRAGMA table_info(babble_history)").toArray().map(({ name }) => name));
+    if (!columns.has("reply_to_id")) storage.sql.exec("ALTER TABLE babble_history ADD COLUMN reply_to_id INTEGER");
+    if (!columns.has("kind")) storage.sql.exec("ALTER TABLE babble_history ADD COLUMN kind TEXT NOT NULL DEFAULT 'user'");
+    if (!columns.has("author_id")) storage.sql.exec("ALTER TABLE babble_history ADD COLUMN author_id INTEGER");
   }
 
   private state(): State | undefined {
@@ -100,6 +90,7 @@ export class ChatMemory {
     if (action === "clear") {
       this.storage.sql.exec("DELETE FROM babble_history; DELETE FROM babble_notes;");
       this.storage.kv.delete(CURSOR);
+      editFilter(this.storage.kv, { op: "clear" }, "admin", Date.now());
       this.invalidate();
       return state?.mode ?? "off";
     }
@@ -111,33 +102,102 @@ export class ChatMemory {
 
   record(id: number, input: MemoryInput, savedAt: number): boolean {
     if (!this.active()) return false;
-    this.storage.sql.exec(
-      "INSERT OR IGNORE INTO babble_history VALUES (?, ?, ?, ?, ?, ?)",
-      id, input.topic, input.author, input.text, normalize(input.text), savedAt,
-    );
+    this.storage.sql.exec(`
+      INSERT OR IGNORE INTO babble_history (${messageColumns}, search, saved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, id, input.topic, input.author, input.author_id, input.text, input.reply_to_id, input.kind, normalize(input.text), savedAt);
     return true;
   }
 
-  context(topic: number, beforeId: number, request: string): MemoryContext | undefined {
+  filters(action?: FilterAction): { filters: KeywordFilter[]; result?: FilterResult } {
+    const { kv } = this.storage;
+    const now = Date.now();
+    const result = action && editFilter(kv, action, "admin", now);
+    return { filters: listFilters(kv, now), result };
+  }
+
+  modelFilter(revision: number, source: "reader" | "chat", action: KeywordAction, evidence: string[]): FilterResult {
+    if (this.current(revision)?.mode !== "proactive") return "inactive";
+    const keyword = normalizeKeyword(action.keyword);
+    if (!keyword) return "invalid_keyword";
+    if (action.op === "add" && !evidence.some((text) => matchesKeyword(text, keyword))) return "not_observed";
+    return editFilter(this.storage.kv, action, source, Date.now());
+  }
+
+  match(text: string, now: number): FilterTrigger | undefined {
+    const state = this.active();
+    if (state?.mode !== "proactive") return;
+    const keyword = matchFilter(this.storage.kv, text, now);
+    if (keyword) return { keyword, revision: state.revision };
+  }
+
+  private filterAvailable(trigger: FilterTrigger, now: number): boolean {
+    return this.current(trigger.revision)?.mode === "proactive" &&
+      listFilters(this.storage.kv, now).some(({ keyword }) => keyword === trigger.keyword);
+  }
+
+  claimFilter(id: number, trigger: FilterTrigger): boolean {
+    const now = Date.now();
+    if (!this.filterAvailable(trigger, now)) return false;
+    const daily = this.daily(now);
+    if (!this.mayWake(daily, now) || (daily.filterChecks ?? 0) >= MAX_FILTER_CHECKS_PER_DAY || daily.filteredIds?.includes(id)) return false;
+    this.storage.kv.put(DAILY, {
+      ...daily, filterChecks: (daily.filterChecks ?? 0) + 1,
+      filteredIds: [...(daily.filteredIds ?? []), id].slice(-2 * MAX_FILTER_CHECKS_PER_DAY),
+    });
+    return true;
+  }
+
+  claimFilterPost(id: number, trigger: FilterTrigger): boolean {
+    const now = Date.now();
+    if (!this.filterAvailable(trigger, now)) return false;
+    const daily = this.daily(now);
+    if (!daily.filteredIds?.includes(id) || !this.mayWake(daily, now)) return false;
+    this.reservePost(daily, now);
+    return true;
+  }
+
+  private replyChain(topic: number, beforeId: number, anchor: ReplyAnchor, cutoff: number): HistoryMessage[] {
+    const chain: HistoryMessage[] = [];
+    let id = anchor?.id;
+    let inline = anchor?.inline;
+    while (id && id < beforeId && chain.length < REPLY_CHAIN_LIMIT) {
+      const [saved] = this.storage.sql.exec<HistoryMessage>(`
+        SELECT ${messageColumns} FROM babble_history WHERE message_id = ? AND topic = ? AND saved_at > ?
+      `, id, topic, cutoff).toArray();
+      const turn = saved ?? inline;
+      if (!turn) break;
+      chain.push(turn);
+      beforeId = id;
+      id = turn.reply_to_id ?? inline?.reply_to_id ?? undefined;
+      inline = undefined;
+    }
+    return chain.reverse();
+  }
+
+  context(topic: number, beforeId: number, request: string, anchor?: ReplyAnchor): MemoryContext | undefined {
     const state = this.active();
     if (!state) return;
     const now = Date.now();
     const { sql } = this.storage;
-    const recent = sql.exec<HistoryMessage>(`
+    const cutoff = now - HISTORY_TTL_MS;
+    const chain = anchor === undefined ? undefined : this.replyChain(topic, beforeId, anchor, cutoff);
+    const recent = chain ? [] : sql.exec<HistoryMessage>(`
       SELECT ${messageColumns} FROM babble_history
       WHERE topic = ? AND message_id < ? AND saved_at > ? ORDER BY message_id DESC LIMIT 4
-    `, topic, beforeId, now - HISTORY_TTL_MS).toArray().reverse();
-    const words = new Set(normalize(request).match(/[\p{L}\p{N}]{3,}/gu)?.slice(0, 30));
+    `, topic, beforeId, cutoff).toArray().reverse();
+    const conversation = `${request} ${chain?.map(({ text }) => text).join(" ") ?? ""}`;
+    const words = new Set(normalize(conversation).match(/[\p{L}\p{N}]{3,}/gu)?.slice(0, 30));
     const candidates = sql.exec<{ topic: number; key: string; text: string }>(`
       SELECT topic, key, text FROM babble_notes WHERE expires_at > ? ORDER BY expires_at DESC LIMIT ?
     `, now, MAX_NOTES).toArray();
     const notes = candidates.map((note) => {
       const matches = normalize(`${note.key} ${note.text}`).match(/[\p{L}\p{N}]{3,}/gu)?.filter((w) => words.has(w)).length ?? 0;
       return { text: note.text, matches, sameTopic: note.topic === topic };
-    }).filter(({ sameTopic, matches }) => sameTopic || matches > 0)
+    }).filter(({ sameTopic, matches }) => (!chain && sameTopic) || matches > 0)
       .sort((a, b) => b.matches - a.matches || Number(b.sameTopic) - Number(a.sameTopic))
       .slice(0, 4).map(({ text }) => text);
-    return { revision: state.revision, recent, notes };
+    const filters = state.mode === "proactive" ? listFilters(this.storage.kv, now) : undefined;
+    return { revision: state.revision, recent, chain, notes, filters };
   }
 
   lookup(revision: number, query: HistoryQuery): HistoryMessage[] {
@@ -165,12 +225,17 @@ export class ChatMemory {
   private daily(now: number): Daily {
     const saved = this.storage.kv.get<Daily>(DAILY);
     const day = dayFor(now);
-    return saved?.day === day ? saved : { day, batches: 0, wakes: 0, lastWake: saved?.lastWake };
+    return saved?.day === day ? saved : {
+      day, batches: 0, wakes: 0, lastWake: saved?.lastWake, filteredIds: saved?.filteredIds?.slice(-MAX_FILTER_CHECKS_PER_DAY),
+    };
   }
 
-  private mayWake(state: State, daily: Daily, now: number): boolean {
-    return state.mode === "proactive" && daily.wakes < MAX_WAKES_PER_DAY &&
-      now - (daily.lastWake ?? -Infinity) >= MIN_WAKE_INTERVAL_MS;
+  private mayWake(daily: Daily, now: number): boolean {
+    return daily.wakes < MAX_WAKES_PER_DAY && now - (daily.lastWake ?? -Infinity) >= MIN_WAKE_INTERVAL_MS;
+  }
+
+  private reservePost(daily: Daily, now: number): void {
+    this.storage.kv.put(DAILY, { ...daily, lastWake: now, wakes: daily.wakes + 1 });
   }
 
   takeBatch(now: number): ReaderBatch | undefined {
@@ -182,7 +247,7 @@ export class ChatMemory {
     // Leave the current millisecond open so later appends cannot slip behind the cursor.
     const candidates = this.storage.sql.exec<Row>(`
       SELECT ${messageColumns}, saved_at FROM babble_history
-      WHERE (saved_at, message_id) > (?, ?) AND saved_at > ? AND saved_at < ?
+      WHERE kind = 'user' AND (saved_at, message_id) > (?, ?) AND saved_at > ? AND saved_at < ?
       ORDER BY saved_at, message_id LIMIT ?
     `, cursor.time, cursor.id, now - HISTORY_TTL_MS, now, MAX_BATCH_MESSAGES).toArray();
     const messages: Row[] = [];
@@ -197,14 +262,14 @@ export class ChatMemory {
     // Claim before inference; a lost/failed read leaves the raw history available.
     this.storage.kv.put(CURSOR, { time: last.saved_at, id: last.message_id });
     this.storage.kv.put(DAILY, { ...daily, batches: daily.batches + 1 });
-    return { state, messages, mayWake: this.mayWake(state, daily, now) };
+    return { state, messages, mayWake: state.mode === "proactive" && this.mayWake(daily, now) };
   }
 
   accept(batch: ReaderBatch, result: ReaderResult, now: number): Row | undefined {
     const state = this.current(batch.state.revision);
     if (!state) return;
     const sources = new Map(batch.messages.map((row) => [row.message_id, row]));
-    const { sql, kv } = this.storage;
+    const { sql } = this.storage;
     for (const note of result.notes) {
       const source = sources.get(note.source_id);
       const key = normalize(scrub(note.key)).slice(0, 60);
@@ -223,8 +288,9 @@ export class ChatMemory {
     `, MAX_NOTES);
     const daily = this.daily(now);
     const target = result.wake && sources.get(result.wake.message_id);
-    if (!target || !batch.mayWake || now - target.saved_at > MAX_WAKE_AGE_MS || !this.mayWake(state, daily, now)) return;
-    kv.put(DAILY, { ...daily, lastWake: now, wakes: daily.wakes + 1 });
+    if (!target || !batch.mayWake || daily.filteredIds?.includes(target.message_id) ||
+        now - target.saved_at > MAX_WAKE_AGE_MS || !this.mayWake(daily, now)) return;
+    this.reservePost(daily, now);
     return target;
   }
 
@@ -258,7 +324,7 @@ export class ChatMemory {
     let next = Math.min(history === null ? Infinity : nextHour(history + HISTORY_TTL_MS), notes === null ? Infinity : nextHour(notes));
     if (history !== null && readerAvailable && this.active()) {
       const cursor = this.cursor();
-      const unread = sql.exec(`SELECT 1 FROM babble_history WHERE (saved_at, message_id) > (?, ?) LIMIT 1`, cursor.time, cursor.id).toArray().length;
+      const unread = sql.exec(`SELECT 1 FROM babble_history WHERE kind = 'user' AND (saved_at, message_id) > (?, ?) LIMIT 1`, cursor.time, cursor.id).toArray().length;
       if (unread) {
         const daily = this.daily(now);
         next = Math.min(next, daily.batches < MAX_READER_BATCHES ? now + READER_INTERVAL_MS : (daily.day + 1) * HISTORY_TTL_MS);

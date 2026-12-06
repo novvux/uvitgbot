@@ -4,7 +4,9 @@ import type { TopOptions } from "../activity-view";
 import { configureBabble, generateGroupBabble, getBabbleMode, trainGroupBabble } from "../babble/storage";
 import type { BabbleReply, BabbleSetting, BabbleSettings } from "../babble/storage";
 import { ChatMemory, READER_INTERVAL_MS } from "../babble/memory";
-import type { HistoryMessage, HistoryQuery, MemoryAction, MemoryContext, MemoryInput, MemoryMode } from "../babble/memory";
+import type { FilterAction, FilterTrigger, KeywordAction } from "../babble/filters";
+import type { HistoryQuery, MemoryAction, MemoryContext, MemoryMode } from "../babble/memory";
+import type { HistoryMessage, MemoryInput, ReplyAnchor } from "../babble/thread";
 import { runMemoryAlarm } from "../babble/reader";
 import type { Env } from "../types";
 
@@ -62,7 +64,7 @@ export class ChatActivity extends DurableObject<Env> {
   }
 
   /** Returns whether this is the first delivery of the message. */
-  async record(messageId: number, userId: number, name: string, sentAt: number, words?: string[], history?: MemoryInput): Promise<boolean> {
+  async record(messageId: number, userId: number, name: string, sentAt: number, words?: string[], history?: MemoryInput): Promise<{ added: boolean; filter?: FilterTrigger }> {
     const { storage } = this.ctx;
     const now = Date.now();
     const today = utcDay(now / 1000);
@@ -101,7 +103,7 @@ export class ChatActivity extends DurableObject<Env> {
       return true;
     });
     if (saved) await this.#memory.schedule(now + READER_INTERVAL_MS);
-    return added;
+    return { added, filter: added && history ? this.#memory.match(history.text, now) : undefined };
   }
 
   babbleSettings(setting?: BabbleSetting): BabbleSettings & { memory: MemoryMode } {
@@ -128,8 +130,35 @@ export class ChatActivity extends DurableObject<Env> {
     return settings;
   }
 
-  babbleMemoryContext(topic: number, beforeId: number, request: string): MemoryContext | undefined {
-    return this.#memory.context(topic, beforeId, request);
+  babbleMemoryContext(topic: number, beforeId: number, request: string, anchor?: ReplyAnchor): MemoryContext | undefined {
+    return this.#memory.context(topic, beforeId, request, anchor);
+  }
+
+  babbleFilters(action?: FilterAction) {
+    return this.#memory.filters(action);
+  }
+
+  babbleChatFilter(revision: number, action: KeywordAction, evidence: string[]) {
+    return this.#memory.modelFilter(revision, "chat", action, evidence);
+  }
+
+  claimBabbleFilter(id: number, trigger: FilterTrigger): boolean {
+    return this.#memory.claimFilter(id, trigger);
+  }
+
+  async claimBabbleFilterPost(id: number, trigger: FilterTrigger): Promise<boolean> {
+    if (!this.#memory.claimFilterPost(id, trigger)) return false;
+    await this.#memory.sync();
+    return !!this.#memory.current(trigger.revision);
+  }
+
+  async rememberBabbleTurns(revision: number, turns: HistoryMessage[]): Promise<void> {
+    if (!this.#memory.current(revision)) return;
+    const now = Date.now();
+    for (const { message_id: id, ...turn } of turns) {
+      if (Number.isSafeInteger(id) && id > 0) this.#memory.record(id, turn, now);
+    }
+    await this.#memory.schedule(now + READER_INTERVAL_MS);
   }
 
   babbleHistory(revision: number, query: HistoryQuery): HistoryMessage[] {

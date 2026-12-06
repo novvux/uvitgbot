@@ -5,7 +5,8 @@ import type { BotContext } from "./commands/types";
 import { commandIndex, registerCommands } from "./commands";
 import { replyBabble } from "./babble/command";
 import { trainingWords } from "./babble/markov";
-import { memoryInput } from "./babble/memory";
+import { memoryInput } from "./babble/thread";
+import type { FilterTrigger } from "./babble/filters";
 import { TOP_CALLBACK_PREFIX, handleTopCallback } from "./commands/top";
 import { handleSetup } from "./setup";
 import { userName } from "./utils/user";
@@ -89,6 +90,7 @@ export default {
     const topCallback = update?.callback_query?.data?.startsWith(TOP_CALLBACK_PREFIX) === true;
     const babbleCommand = command?.name === "babble" || command?.name === "babblesettings";
     let newGroupMessage: boolean | undefined;
+    let filter: FilterTrigger | undefined;
     // /top is read-only so asking for the ranking doesn't change it.
     if (
       command?.name !== "top" && message && from && !from.is_bot && !message.sender_chat &&
@@ -100,8 +102,10 @@ export default {
         !message.has_protected_content ? trainingWords(message.text) : undefined;
       try {
         const history = requestedCommand === undefined ? memoryInput(message) : undefined;
-        newGroupMessage = await env.CHAT_ACTIVITY.getByName(String(message.chat.id))
+        const result = await env.CHAT_ACTIVITY.getByName(String(message.chat.id))
           .record(message.message_id, from.id, name, message.date, words, history);
+        newGroupMessage = result.added;
+        filter = env.AI ? result.filter : undefined;
       } catch (err) {
         // Retry ordinary updates, but don't let stats storage block moderation.
         if (!command || babbleCommand) throw err;
@@ -114,7 +118,7 @@ export default {
     const cache = cachedBotInfo;
     const botInfo = cache && cache.token === env.BOT_TOKEN && cache.apiRoot === env.TELEGRAM_API_ROOT
       ? cache.info : undefined;
-    if (!command && !topCallback && (requestedCommand !== undefined || !newGroupMessage || !message || !addressesBot(message, botInfo))) {
+    if (!command && !topCallback && (requestedCommand !== undefined || !newGroupMessage || !message || (!filter && !addressesBot(message, botInfo)))) {
       return new Response();
     }
 
@@ -136,6 +140,7 @@ export default {
     } else if (command) registerCommands(bot, env);
     else bot.on("message", async (ctx) => {
       if (addressesBot(ctx.message, ctx.me)) await replyBabble(ctx, env);
+      else if (filter) await replyBabble(ctx, env, undefined, filter);
     });
 
     let response = new Response();

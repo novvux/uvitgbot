@@ -1,6 +1,6 @@
 import worker, { ChatActivity as AppChatActivity } from "../../src/index";
 import { emptyBabbleModel, trainBabble } from "../../src/babble/markov";
-import { HISTORY_TTL_MS } from "../../src/babble/memory";
+import { ChatMemory, HISTORY_TTL_MS } from "../../src/babble/memory";
 import type { Env } from "../../src/types";
 
 export { DailyPhoto } from "../../src/index";
@@ -33,6 +33,16 @@ export class ChatActivity extends AppChatActivity {
     await super.alarm();
   }
 
+  testLegacyHistoryUpgrade(): void {
+    const { storage } = this.ctx;
+    storage.sql.exec(`
+      ALTER TABLE babble_history DROP COLUMN kind;
+      ALTER TABLE babble_history DROP COLUMN reply_to_id;
+      ALTER TABLE babble_history DROP COLUMN author_id;
+    `);
+    new ChatMemory(storage);
+  }
+
   expireTestHistory(): void {
     this.ctx.storage.sql.exec("UPDATE babble_history SET saved_at = ?", Date.now() - HISTORY_TTL_MS - 1000);
   }
@@ -51,7 +61,7 @@ export class ChatActivity extends AppChatActivity {
 export default {
   async fetch(request: Request, env: Env, execution: ExecutionContext) {
     const path = new URL(request.url).pathname;
-    if (path === "/test/legacy" || path === "/test/memory-alarm" || path === "/test/next-alarm" || path === "/test/expire-history") {
+    if (["/test/legacy", "/test/memory-alarm", "/test/next-alarm", "/test/expire-history", "/test/legacy-history"].includes(path)) {
       if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) return new Response(null, { status: 403 });
       const { chatId, mode, samples } = await request.json<{ chatId: number; mode: string; samples: number }>();
       const namespace = env.CHAT_ACTIVITY as DurableObjectNamespace<ChatActivity>;
@@ -59,6 +69,7 @@ export default {
       if (path === "/test/legacy") await activity.seedLegacyBabble(mode, samples);
       else if (path === "/test/memory-alarm") await activity.runTestAlarm();
       else if (path === "/test/next-alarm") return Response.json(await activity.testAlarmTime());
+      else if (path === "/test/legacy-history") await activity.testLegacyHistoryUpgrade();
       else await activity.expireTestHistory();
       return new Response();
     }

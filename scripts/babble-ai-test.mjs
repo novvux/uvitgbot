@@ -22,7 +22,7 @@ const mock = createServer(async (req, res) => {
     const payload = chunks.length ? JSON.parse(Buffer.concat(chunks)) : {};
     const method = req.url.split("/").at(-1);
     if (req.url === "/test/ai") {
-      const prompt = JSON.parse(payload.input.messages[1].content);
+      const prompt = JSON.parse(payload.input.messages.findLast(({ role }) => role === "user").content);
       calls.push({ ...payload, prompt });
       if (calls.length === 1) await holdFirst;
       if (prompt.request === "Проверка недоступности") {
@@ -97,7 +97,23 @@ async function aiReply(update, prompt, target = update.message.message_id, expec
     releaseFirst();
   }
   assert.equal(calls[index].model, DEFAULT_BABBLE_AI_MODEL);
-  assert.deepEqual(calls[index].prompt, prompt);
+  const { input, prompt: actual } = calls[index];
+  assert.equal(actual.request, prompt.request);
+  if (prompt.quoted_message) {
+    const original = update.message.reply_to_message;
+    assert.equal(actual.current_author, update.message.from.first_name);
+    assert.equal(actual.reply_to.author, original.from.first_name);
+    assert.equal(actual.reply_to.message_id, original.message_id);
+    if (original.from.id === bot.id) {
+      assert.equal(actual.reply_to.speaker, "assistant");
+      assert.deepEqual(input.messages.at(-2), { role: "assistant", content: prompt.quoted_message });
+      assert.equal(actual.prior_turns, undefined, "a bot reply isn't repeated as user text");
+    } else {
+      assert.equal(actual.prior_turns.at(-1).text, prompt.quoted_message);
+      assert.equal(actual.prior_turns.at(-1).kind, original.from.is_bot ? "other_bot" : "user");
+      assert.notEqual(actual.reply_to.speaker, "assistant");
+    }
+  } else assert.equal(actual.reply_to, undefined);
   if (DEFAULT_BABBLE_AI_MODEL === "@cf/google/gemma-4-26b-a4b-it") {
     assert.equal(calls[index].input.max_completion_tokens, 384);
     assert.deepEqual(calls[index].input.chat_template_kwargs, { enable_thinking: false });
@@ -173,6 +189,8 @@ try {
   await aiReply(update(mentioned, { ...from(208), entities: [{ type: "mention", offset: 0, length: 9 }] }), { request: mentioned });
   await aiReply(update("И что?", { ...from(209), reply_to_message: { ...original, from: bot } }),
     { request: "И что?", quoted_message: original.text });
+  await aiReply(command("/babble Это ты?", { reply_to_message: { ...original, from: { ...bot, id: 2, first_name: "OtherBot" } } }),
+    { request: "Это ты?", quoted_message: original.text });
   const afterAll = calls.length;
   assert.equal(await send(update("Обычное сообщение", from(210))), undefined);
   assert.equal(calls.length, afterAll, "all mode still does not send unrelated chat");
