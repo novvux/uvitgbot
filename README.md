@@ -13,8 +13,8 @@ Telegram group bot for fun commands, activity rankings, and warnings, running on
 | `/flip` | everyone | flip a coin |
 | `/8ball Will I win?` | everyone | ask the magic 8-ball a yes/no question |
 | `/pick pizza \| tacos \| sushi` | everyone | pick one option at random |
-| `/babble [text]` | everyone | reply using the chat's selected Babble mode |
-| `/babblesettings status` / `markov` / `ai` / `off` / `reset` | group admins | inspect settings, select one mode, or erase the Markov model |
+| `/babble [text]` | everyone | ask Babble for a Workers AI reply |
+| `/babblesettings status` / `ai` / `off` | group admins | inspect settings, enable, or pause Babble |
 | `/warn <reason>` | group admins | reply to warn a member; 3 warnings trigger a 1-hour mute |
 | `/warns` | group admins | reply to see a member's warnings |
 
@@ -57,55 +57,35 @@ is needed for activity.
 
 ### Russian babble
 
-Babble has two mutually exclusive engines. Group admins use `/babblesettings`:
+Babble uses Workers AI. Group admins use `/babblesettings`:
 
 | Setting | Behavior |
 |---|---|
-| `status` (or no argument) | Show the active mode, Markov warm-up, or the configured AI model |
-| `markov` | Learn from new group messages and generate replies only with the Markov chain |
-| `ai` | Use Workers AI for every Babble trigger; stop Markov training |
-| `off` | Stop automatic replies and training; keep the Markov model for later |
-| `reset` | Delete the group's Markov model and recent-reply fingerprints without changing modes |
+| `status` (or no argument) | Show whether Babble is enabled and list its settings |
+| `ai` | Enable Workers AI replies in the group |
+| `off` | Pause replies and memory collection |
 
-The old wordlist generator and the `/babblelearn` and `/babbleai` commands have
-been removed. On upgrade, a group that previously enabled full AI (`all`) stays
-in AI mode; otherwise, a group with an existing Markov model stays in Markov
-mode. Other groups start off, including groups that used only question-based AI:
-full AI now includes mentions and replies, so a group admin must opt in.
+On upgrade, existing AI settings are preserved. Groups that used only Markov
+or legacy question-only mode stay off until an admin opts into AI. Old Markov
+models and fingerprints are deleted when each chat's Durable Object next runs.
 
-In either mode, `/babble`, mentions of the bot in text or captions, and direct
-replies to the bot can trigger a response. Commands take precedence. Ordinary
-messages, bots, edits, and retries don't trigger replies. A bare `/babble` sent
-in reply to another message targets the original message; adding text after the
-command targets the command itself. Private chats use AI for `/babble` only.
-
-#### Markov chain
-
-Tell participants before enabling `markov`: generated replies can contain
-fragments of chat messages. For the bot to receive ordinary messages, make it a
-group admin or turn off privacy mode in @BotFather. It trains on new one-line
-Russian messages with up to **40 words and 600 characters**. It skips commands,
-bots, forwards, messages sent via other bots, protected messages, and text with
-links, mentions, or other entities. Training isn't retroactive.
-
-The chain warms up after 16 samples. It stores up to **4,096 contexts**,
-**12,288 transitions**, and **8,192 training fingerprints** in the group's
-existing SQLite Durable Object, with no message log. It generates up to 40 words
-and avoids repeating its last 48 replies. The generator tries to match keywords
-from the command or quoted text, then tries without keywords in the same chain.
-Whole-message or deterministic copies are allowed only as a last resort, with a
-5% chance. When the chain can't create a reply, an explicit `/babble` gives a
-notice; automatic triggers stay quiet. Neither case invokes AI.
+When enabled, `/babble`, Telegram mentions in text or captions, direct
+replies to the bot, and calls by name such as `Бабл, так?` can trigger a
+response. Commands take precedence. Ordinary text messages, bots, edits, and
+retries don't trigger ordinary replies. A bare `/babble` sent in reply to
+another message targets the original message; adding text after the command
+targets the command itself. Private chats use AI for `/babble`, photos, image
+files, and stickers.
 
 #### Workers AI
 
-Without memory, a text request includes only the current request and the
-replied-to text or caption, up to 800 characters each. Protected text and
-protected photos are never sent to AI. Tell participants before enabling `ai`
-in a group.
+Without chat memory, the only conversation text sent to Gemma is the current
+request and the replied-to text or caption, up to 800 characters each. Gemma
+also gets the relevant Telegram names and IDs. Protected text and protected
+photos are never sent to AI. Tell participants before enabling `ai` in a group.
 The bot has no cooldown or daily cap on ordinary solicited replies; [Cloudflare's Workers
 AI Free quota](https://developers.cloudflare.com/workers-ai/platform/pricing/)
-still applies. Inference failures never cause a switch to Markov.
+still applies. There is no fallback engine if inference fails.
 
 The default is `@cf/google/gemma-4-26b-a4b-it` through the `AI` binding. Override
 it with `BABBLE_AI_MODEL` in the top-level `vars` in `wrangler.jsonc`, or set it
@@ -134,53 +114,53 @@ private files, and binary downloads aren't supported.
 Each chat can make 12 attempts per UTC day, and this bot can make 60 total,
 including failed downloads. Ordinary `/babble` replies don't use this limit.
 Only the file URL goes to GitHub. The question and file excerpt go to the AI
-without quotes, photos, chat history, or tools, and the web turn isn't saved
-to memory. Inference still uses the account's shared Workers AI quota.
+without quotes, photos, chat history, or tools; the model is asked to give the
+source URL and say if the excerpt is truncated. The web turn isn't saved to
+memory. Inference still uses the account's shared Workers AI quota.
 
 #### Photo and sticker vision
 
-Vision is on by default in private chats and groups already using `ai`
-mode with the default Gemma 4 model. Put `/babble` at the start of a photo's
-caption, or reply directly to a Telegram photo with `/babble`. This includes
-forwarded photos: reply to the forward, since commands in inherited captions
-don't trigger vision. Add a question after the command, for example
-`/babble Что написано на фото?`. An
-admin can check `/babblesettings vision` or turn it off with `/babblesettings
-vision off`. The setting is separate from memory.
+With the default Gemma 4 model, send a Telegram photo, an image as a file,
+or a sticker in a private chat and the bot replies without a command. In groups
+using `ai`, attach the image or sticker directly to a reply to the bot or
+mention the bot in the caption. The bot can also see the attachment when you
+mention it while replying to a media message. An admin can check
+`/babblesettings vision` or turn it off with `/babblesettings vision off`.
 
-Only the photo on the command itself or in its immediate reply target can be
-analyzed. If both have photos, the bot uses only the one on the command. It
-never looks for photos in older replies, albums, or stored history. It downloads
-one JPEG or PNG Telegram preview, up to 1280 pixels on either edge and 512 KiB,
-and sends it to Gemma for one completion. It doesn’t download
-unsolicited photos or inspect photos from filter matches, background reading,
-or ordinary mentions. Protected photos, videos, and photos sent
-as files aren’t analyzed. The bot doesn’t save the image, its file ID, or its
-vision answer to memory. An ordinary photo caption can still be retained as
-text if group memory is enabled. Vision uses the same Workers AI quota as text.
+You can put `/babble` at the start of an image caption or reply to a media
+message with a question such as `/babble Что на картинке?`. To analyze
+forwarded media, reply to it with a command; forwarded captions don't trigger
+vision. The bot sends at most one still image to the model: the current
+attachment first, then the immediate reply target. For replies across topics
+in the same group, it processes the current attachment, not the external
+quote. It doesn't look up older replies or other album items. Keyword filters
+and the background reader still see only text.
 
-Reply to a sticker with `/babble Опиши стикер` to ask about its image. The bot
-uses one still preview in JPEG, PNG, or WebP. It can read a static sticker
-without a thumbnail; animated and video stickers need a Telegram thumbnail,
-and the bot does not analyze their motion. Protected stickers are never loaded,
-and the sticker image, file ID, and vision answer aren't saved to memory.
+The bot supports JPEG and PNG photos, plus JPEG, PNG, and WebP stickers and
+images sent as files. The image passed to the model is bounded to 1280 pixels
+per edge and 512 KiB; large image files can use a Telegram thumbnail if one is
+available. Static stickers can be read without a thumbnail; animated and video
+stickers require a thumbnail and aren't analyzed for motion. Protected media,
+videos, and non-image documents aren't analyzed.
 
-Reply to a user's message with `/babble react` to request a native Telegram
-emoji reaction instead of a text reply. A bare `/babble` reply to a sticker
-also requests a reaction. These commands work in DMs and in `ai` groups;
-reactions to photos or stickers require vision. The bot uses only standard
-emoji allowed by the chat and stays silent if a reaction is unsuitable,
-disabled, or rejected.
+The first time a sticker is needed in a chat, Gemma makes a short description
+of the preview. Subsequent uses pass that description as text, saving the
+Telegram download and image inference. The chat's existing SQLite Durable
+Object keeps up to 256 descriptions, keyed by Telegram's stable sticker ID.
+Entries are reused for up to 30 days. `/babblesettings vision off` clears the
+chat's cache. The cache does not store images, downloadable file IDs, or
+conversation-specific replies. Vision turns aren't added to chat memory,
+though an ordinary photo caption can still be retained as text.
 
-In groups with `ai`, `vision on`, and `memory proactive`, the bot can also
-visually assess fresh, non-forwarded stickers as they arrive. It may react on
-the sticker itself or do nothing; it never sends a text reply to an unsolicited
-sticker. Each assessment reserves one slot in the shared automatic reaction
-budget (one every five minutes and 12 per UTC day), even if it doesn't react.
-DMs and groups without proactive memory don't analyze unsolicited stickers.
-Photos still require an explicit command. Use `/babblesettings vision off` to
-stop sticker and photo vision, or `/babblesettings memory on` to keep vision
-available only on request.
+Reply with `/babble react` to request a native Telegram emoji reaction instead
+of a text reply. A bare `/babble` reply to a sticker also requests a reaction.
+The bot only uses standard emoji allowed by the chat. In groups with `ai`,
+`vision on`, and `memory proactive`, it can also assess fresh, non-forwarded
+photos and stickers that weren't addressed to it. It either reacts or stays
+silent. These checks share the reader's reaction budget: one every five minutes
+and 12 per UTC day. Use `memory on` instead to keep vision on normal Babble
+triggers without unsolicited reactions. All inference still counts toward the
+account's Workers AI quota.
 
 #### Workers AI memory
 
@@ -190,26 +170,34 @@ bot. A group admin can choose one of the following in `ai` mode:
 
 | Command | Behavior |
 |---|---|
-| `/babblesettings memory on` | Archive new messages and extract notes; reply only to normal Babble triggers |
+| `/babblesettings memory on` | Keep recent text, extract notes and member profiles, and learn reply style; reply only to normal Babble triggers |
 | `/babblesettings memory proactive` | Also let the bot manage keyword filters, reply, or react with emoji without a command |
-| `/babblesettings memory off` | Pause collection, reading, proactive posts, and history lookup |
-| `/babblesettings memory clear` | Delete stored history, notes, and keyword filters without changing the mode |
-| `/babblesettings memory` | Show the mode, models, and current reader interval |
+| `/babblesettings memory off` | Pause collection, reading, personalization, proactive posts, and history lookup |
+| `/babblesettings memory clear` | Delete history, notes, profiles, learned style, and keyword filters without changing the mode |
+| `/babblesettings memory` | Show the mode, models, learned style, and current reader interval |
 
-The bot retains up to 500 characters per eligible message for **24 hours** in
-the existing per-group SQLite Durable Object. It can't fetch messages from
-before opt-in. Protected text, forwards, links, code, and contact-like messages
+The `babble_history` table is a short-lived buffer for reply context, search,
+and unread reader batches. The bot uses up to 500 characters per eligible
+message for **2 hours** after saving it. An alarm deletes expired rows in
+batches, so they can still show in Data Studio until cleanup (normally within
+another hour). On upgrade, the first invocation of each existing object removes
+history outside the new window. It can't fetch messages from before opt-in.
+Protected text, forwards, links, code, and contact-like messages
 are excluded. AI replies and their `/babble` prompts are saved as conversation
-turns, but aren't processed by the background reader. Other bot messages and
-commands aren't archived. To receive ordinary group messages, the bot must be
-an admin or have privacy mode disabled in @BotFather.
+turns, but aren't processed by the background reader. Plain-text calls by name
+can be read for style and member context, not for autonomous replies or notes.
+Other bot messages and commands aren't archived. To receive ordinary group
+messages, the bot must be an admin or have privacy mode disabled in @BotFather.
 
 A Durable Object alarm sends a bounded batch of unread messages to
 `@cf/zai-org/glm-4.7-flash` after about **5 minutes** by default. The reader can
 adjust the interval for its group to **2–20 minutes** to make active discussions
 more timely or save quota in quiet chats. It doesn't call AI when there's
-nothing new to read. It extracts sourced notes about slang, jokes, decisions, and
-group projects, not personal profiles. For each note the reader chooses a
+nothing new to read. It extracts up to **6 notes per batch** about slang, jokes,
+decisions, and group projects, not personal profiles. The separate `babble_notes`
+table keeps up to **200 notes per group** across all topics, not one note per
+message. The same key in the same topic updates the existing note. At the cap,
+notes expiring soonest are removed first. For each note the reader chooses a
 retention period of **1 hour to 30 days** from when it is saved or updated. The
 Worker defaults to **24 hours** if the model omits the duration or supplies an
 invalid one, and caps longer durations at **30 days**. The notes expire, not
@@ -220,8 +208,17 @@ but eligible text is still searchable while retained. Set `BABBLE_READER_MODEL`
 in the production Wrangler `vars` to override the reader, or `off` to keep
 recent history without background inference.
 
-In Cloudflare Data Studio, `babble_notes.expires_at` is a Unix timestamp in
-**milliseconds**. Convert it to seconds when displaying it as a date:
+In Cloudflare Data Studio, check a single chat's Durable Object. This counts
+physically present notes and separates out any already expired notes awaiting
+cleanup. Timestamps are in **milliseconds**.
+
+```sql
+SELECT COUNT(*) AS stored_notes,
+       COUNT(CASE WHEN expires_at > unixepoch() * 1000 THEN 1 END) AS unexpired_notes
+FROM babble_notes;
+```
+
+To display expiry as a date:
 
 ```sql
 SELECT topic, key, datetime(expires_at / 1000, 'unixepoch') AS expires_at_utc
@@ -235,19 +232,120 @@ message sent in the last **7 minutes**, even if older messages have just arrived
 or are still being summarized. Reactions use standard emojis allowed by the
 group, with at most one every 5 minutes and 12 per UTC day. This is separate
 from the reader's existing reply budget (one per hour, six per UTC day), but
-shared with visual sticker reactions. If a reaction is not allowed or delivery
-fails, the bot doesn't post a text fallback.
+shared with automatic photo and sticker reactions. If a reaction is not
+allowed or delivery fails, the bot doesn't post a text fallback.
 
-On replies, the chat model gets up to **eight preceding messages from the actual
-reply chain**, in order. Previous replies from this bot go in with the actual
-`assistant` role; other participants have distinct speaker labels even if they
-share a display name. Telegram sender IDs used to assign the labels stay in the
-short-lived archive, not in the AI requests. It doesn't use unrelated recent
-messages as conversation turns. If a link is missing (for example, from before
-the upgrade), the chain stops; Telegram still supplies the immediate quote.
-For messages outside a reply chain it gets a few recent messages from the same
-topic. It can also use `chat_history` to search or fetch retained text within
-the group. This requires a chat model that supports function calling.
+On replies, the chat model gets up to **eight preceding messages from the reply
+chain**, in order. The bot sends the model a separate addressee signal for
+commands, name calls, Telegram mentions, and replies to the bot. The author
+of a quoted message isn't necessarily the person being addressed. With group
+memory enabled, a short follow-up such as `А что ты думаешь?` can also work
+without a mention or reply button: the latest retained turn in the same topic
+must be a reply from Бабл to that same sender within two minutes. The bot tracks
+the recipient separately from any message it quoted in its reply. If the model
+finds the follow-up isn't meant for it, it can stay silent; inferred follow-ups
+can't change saved style rules or filters.
+
+Previous replies from this bot go in with the actual `assistant` role. Gemma
+sees a participant's Telegram user ID next to their display name and username
+(if any) in the current message, quotes, and retained history. The ID stays
+stable even when names change or two people share a name. The latest name and
+username observed on a member's own messages are kept by ID in the group's
+existing `activity` table, independently of chat memory. The background
+reader still uses temporary speaker labels instead of Telegram user IDs.
+
+The model doesn't use unrelated recent messages as conversation turns. If a
+link is missing (for example, from before the upgrade), the chain stops;
+Telegram still supplies the immediate quote. For messages outside a reply
+chain it gets a few recent messages from the same topic. It can also use
+`chat_history` to search or fetch retained text within the group. This requires
+a chat model that supports function calling.
+
+#### Tagging people
+
+In an addressed text request, try `Бабл, позови @alex_dev` for a known username,
+or reply to a member's message and ask Бабл to tag its author. The second
+option also works for someone without a username and doesn't require group
+memory. Gemma can select up to two participants from the available context;
+it doesn't receive a full member list. The Worker checks each selected ID
+with Telegram in the same group and attaches a native mention without changing
+the answer text or running another inference just to add the tag. If Telegram
+can't confirm a tag (for example, the user left or the handle changed), the
+answer is still sent without that tag. Telegram only guarantees member lookups
+when the bot is a group administrator. Automatic replies and DMs don't tag
+participants.
+
+#### Member profiles
+
+With `ai` and group memory enabled, the same reader can remember hobbies,
+contributions to group projects, and reply preferences that people state in
+their own messages. For example, `Я увлекаюсь фотографией` can help Бабл make
+a relevant comparison next time it answers that person. Members don't need to
+fill in a form. No entry is created without a source message, and the reader
+is instructed not to record private details, guesses, or claims about other
+people.
+
+Profiles live in `babble_profiles` in the same Durable Object, separate from
+the 200 group notes. Each person can have up to three entries of at most 120
+characters each, one per category, with up to 600 entries total per group.
+Hobbies and project facts expire after 30 days. Reply preferences expire after
+**24 hours**; only a marker that the preference existed remains, not its text.
+The reply model receives only the current speaker's profile in that group.
+Profiles aren't used in DMs or to choose whom to approach or react to.
+
+Use `/babble profile off` in the group to delete your profile there and prevent
+new entries. `/babble profile on` resumes learning from new messages. This
+setting doesn't change the group's ordinary two-hour message buffer. Admins can
+use `memory clear` to clear all profiles alongside the other memory data; this
+does not undo individual opt-outs.
+
+#### Learned group style
+
+In `ai` groups with memory enabled, Бабл adapts to the group's conversation and
+casual feedback, such as `Баблу бы побольше сухого юмора` or `Бабл, без
+канцелярита звучит лучше`. Users don't need a command, and learning itself
+doesn't post a message. The existing reader looks for corroboration from two
+different participants within the retained history; repeated feedback from one
+account doesn't change the group's style.
+
+The bot keeps up to four predefined preferences (humor, tone, detail, and
+emoji). They apply across that group's topics, including text, vision, and
+filter-triggered replies, not in other groups or DMs. The reader doesn't copy
+chat messages into instructions or let style change tool access, privacy, or
+when the bot replies. Confirmed preferences expire after **24 hours**; only a
+count and the latest expiry time remain. Admins can see the active style and
+expiry count in the memory status, pause learning and use with `memory off`,
+or clear both with `memory clear`. Learning uses the same reader batches and
+limits; it doesn't add a model call to replies.
+
+#### Memory by request
+
+In an `ai` group, ask Бабл in ordinary text to remember a shared fact or a
+preference for future replies. For example:
+
+- `Бабл, запомни: наш проект называется «Маяк».`
+- `Бабл, заканчивай каждое сообщение словом «увы».`
+- `Бабл, забудь правило про подпись.`
+
+Gemma selects what to save or forget using a tool. Only an explicit, direct
+text request can change this memory; a one-off request, forwarded message,
+image, or background reader can't. The bot keeps up to eight entries per group,
+with up to 160 characters each. Entries apply across the group's topics and
+are separate from chat history and automatically learned style. Saved facts
+and preferences go into Gemma's future reply context; automatic replies
+receive only saved style preferences. Gemma writes the final answer itself.
+The Worker does not append a prefix, suffix, or other text to it.
+
+Entries are stored in `babble_remembered` in the existing chat Durable Object.
+Shared facts stay saved until replaced or removed. Explicit style preferences
+last **24 hours** from saving or updating them. After expiry their wording is
+deleted; Бабл keeps only a count of expired preferences and the most recent
+expiry time, not the old instructions. Old style entries without a timestamp
+are retired the same way on upgrade. This works without background memory.
+Admins can use `/babblesettings rules` to inspect active entries and the expiry
+summary, `rules off` or `rules on` to pause or resume their use, and
+`rules clear` to delete them and the summary. `memory clear` does not change
+these explicit settings.
 
 #### Live keyword filters
 
@@ -267,20 +365,22 @@ Filters do not expire. Existing filters that haven't expired yet are carried
 over; re-add any that already expired. Each group can keep up to 12 filters.
 
 The Worker checks the full eligible message as it arrives, even if the keyword
-is past the archived 500-character excerpt. Matching ignores case and uses
-whole words or phrases, so `телескоп` won't match `телескопом`. The chat model
-gets the matched keyword and its optional context (up to 160 characters) as
-separate trigger metadata, not as a message or remembered fact. A live check
-sees the matching message and its reply chain, not unrelated recent messages,
-notes, other filters, or history search. The model can return `SKIP`, which
-sends nothing, keeps the filter, and prevents a later reader retry of the same
-message. The group gets up to 24 live evaluations and 12 live replies per UTC
-day; replies are spaced at least one minute apart.
+is past the archived 500-character excerpt. Filters match case-insensitive
+substrings: `бабл` matches `Баблов`, and `телескоп` matches `телескопом`.
+For phrases, punctuation and whitespace between words are treated as spaces.
+The chat model gets the matched keyword and its optional context (up to 160
+characters) as separate trigger metadata, not as a message or remembered fact.
+A live check sees the matching message and its reply chain, not unrelated
+recent messages, notes, other filters, or history search. The model can return
+`SKIP` to send nothing, keep the filter, and prevent a later reader retry of
+the same message. The group gets up to 24 live evaluations and 12 live replies
+per UTC day; replies are spaced at least one minute apart.
 The batch reader has a separate wake budget and cannot use up the live filter
 budget. All of these replies are silent and stay in the source topic.
 
-Normal Babble commands, direct replies to the bot, and mentions take priority
-and don't use the filter budget. Filters pause outside `ai` + `memory proactive`.
+Normal Babble commands, direct replies to the bot, Telegram mentions, and
+plain-text calls like `Бабл, так?` take priority and don't use the filter budget.
+Filters pause outside `ai` + `memory proactive`.
 If `filters test` matches but actual messages never reach the bot, check that
 it is a group admin or that privacy mode is disabled in @BotFather.
 
@@ -309,7 +409,7 @@ menu refresh below to publish the updated list to Telegram.
 ## Setup
 
 ```bash
-npm install
+npm ci
 
 # 1. Create the bot and get a token from @BotFather.
 # 2. Create the KV namespace and paste its id into wrangler.jsonc:
@@ -380,8 +480,7 @@ npm run test:commands            # fun command logic (no server required)
 npm run test:daily-photo         # scheduled posting and restart dedup (starts its own mocks)
 npm run test:e2e                 # menu setup and webhook round-trip against wrangler dev
 npm run test:activity            # assert leaderboard delivery, sorting, filters, and paging
-npm run test:babble              # Markov settings, training, and automatic replies
-npm run test:babble-ai           # AI routing, mode migration, and uncapped requests with mocks
+npm run test:babble-ai           # AI routing, automatic media, sticker cache, reply rules, and quotas with mocks
 npm run test:babble-memory       # reader alarms, history lookup, and autonomous posts with mocks
 ```
 
@@ -402,11 +501,11 @@ src/commands/types.ts    Command interface (name, description, adminOnly, handle
 src/commands/*.ts        one file per command — drop-in modules
 src/middleware.ts        requireAdmin gate (native Telegram admins)
 src/storage/warns.ts     warning persistence on Cloudflare KV
-src/babble/              mode settings, reply routing, persistence, Markov chain, and AI inference
+src/babble/              mode settings, reply routing, memory, and AI inference
 src/activity-view.ts     leaderboard options and UTC day boundaries
 src/storage/activity.ts per-group counts, recent breakdown, and optional babble model
 src/utils/               duration parsing, target resolution, HTML helpers
 ```
 
 Flow: `POST /webhook` → secret-token verification → count eligible messages →
-route commands (including the admin gate) or reply to a message addressed to the bot.
+route commands, reply when addressed, or handle eligible incoming media.

@@ -4,6 +4,8 @@ import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { unstable_dev } from "wrangler";
 import { BABBLE_AI_TEXT_LIMIT, DEFAULT_BABBLE_AI_MODEL } from "../src/babble/ai.ts";
+import { PREFERENCE_TTL_MS } from "../src/babble/preferences.ts";
+import { rememberIntent } from "../src/babble/rules.ts";
 import { githubFileUrl, WEB_READ_BOT_LIMIT, WEB_READ_CHAT_LIMIT, WEB_READ_EXCERPT_BYTES } from "../src/babble/web.ts";
 
 const githubPage = "https://github.com/octocat/Hello-World/blob/master/README";
@@ -19,6 +21,24 @@ for (const invalid of [
   githubPage.replace("README", "%00test"), `${githubRaw}?token=secret`, "https://[::1]/test", "file:///etc/hosts",
 ]) assert.equal(githubFileUrl(invalid), undefined, invalid);
 
+const signOff = "заканчивай каждое сообщение словом «увы».";
+const projectName = "наш проект называется «Маяк».";
+const signature = { key: "signature", kind: "style", text: signOff };
+const project = { key: "project", kind: "fact", text: projectName };
+for (const phrase of [
+  `Бабл, ${signOff}`, "@test_bot, можешь заканчивать каждое сообщение словом увы?",
+  "добавляй в конец каждого сообщения «увы»", "теперь заканчивай каждый ответ словом увы",
+  "в конце каждого ответа пиши «увы».", "Please end every message with “увы”.",
+  "Бабл, запомни: наш проект называется «Маяк».", "Бабл, не забывай, что у нас встреча.", "Don't forget the release is on Friday.",
+]) assert.equal(rememberIntent(phrase), "remember", phrase);
+for (const phrase of [
+  "End this reply with alas", "заканчивай ответ словом увы", "Мне говорят «запомни текст»",
+  "В конце каждого ответа я пишу увы", "What does ‘always’ mean?",
+]) {
+  assert.equal(rememberIntent(phrase), undefined, phrase);
+}
+assert.equal(rememberIntent("Бабл, убери подпись"), "forget");
+
 const group = { id: -1001234000001, type: "supergroup", title: "AI test" };
 const bot = { id: 1, is_bot: true, first_name: "Bot", username: "test_bot" };
 const admin = { id: 111, is_bot: false, first_name: "Admin" };
@@ -31,10 +51,26 @@ const downloads = [];
 const reactions = [];
 const rejectedReactions = new Set();
 const chatReactions = new Map();
+const memberResults = new Map();
+const memberLookups = [];
+const memberKey = (chatId, userId) => `${chatId}:${userId}`;
 const webDownloads = [];
 const webText = "export const answer = 42;\n";
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aChkAAAAASUVORK5CYII=", "base64");
+const widePng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAABkAAAAABCAMAAACxBpJmAAAAA1BMVEUAAP+KeNJXAAAAFUlEQVQ4y2NgGAWjYBSMglEwCsgAAAZBAAFUSEBMAAAAAElFTkSuQmCC", "base64");
 const webp = Buffer.from("UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoIAAgAAgA0JaQAA3AA/vuUAAA=", "base64");
+const imagePart = (mime, bytes) => ({ type: "image_url", image_url: { url: `data:image/${mime};base64,${bytes.toString("base64")}` } });
+const stickerDescription = "Белый кот машет лапой.";
+const stickerReply = "Вижу тестовый стикер.";
+const photoReply = "Вижу тестовую фотографию.";
+const exactReply = "  Это текст модели: @имя.\nБез добавленной подписи.  ";
+const webModelReply = `Вот разбор файла.\n\nПодробности: ${githubRaw}`;
+const completion = (content) => ({ choices: [{ message: { content, reasoning_content: "Не показывать" } }] });
+const taggedCompletion = (text, mentions, content = null) => ({ choices: [{ message: { content, tool_calls: [{
+  type: "function", id: "tag_1", function: { name: "reply_with_mentions", arguments: JSON.stringify({ text, mentions }) },
+}] } }] });
+let memoryInference;
+let rejectNextStickerDescription = false;
 let holdDownload;
 let releaseDownload;
 let releaseFirst;
@@ -61,7 +97,7 @@ const mock = createServer(async (req, res) => {
       else res.writeHead(404).end();
       return;
     }
-    if (req.url.startsWith("/file/botFAKE/photos/")) {
+    if (req.url.startsWith("/file/botFAKE/photos/") || req.url.startsWith("/file/botFAKE/documents/")) {
       assert.equal(req.method, "GET");
       downloads.push(method);
       if (holdDownload) await holdDownload;
@@ -70,7 +106,9 @@ const mock = createServer(async (req, res) => {
         res.write(Buffer.alloc(300_000));
         res.end(Buffer.alloc(250_000));
       } else if (method === "redirect.png") res.writeHead(302, { location: "/file/botFAKE/photos/unexpected.png" }).end();
-      else if (method === "invalid-image.png") res.writeHead(200).end("Not a photo");
+      else if (method === "invalid-image.png" || method === "document-invalid.png") res.writeHead(200).end("Not a photo");
+      else if (method === "document-wide.png") res.writeHead(200, { "content-type": "image/png" }).end(widePng);
+      else if (method === "document-webp.png") res.writeHead(200, { "content-type": "application/octet-stream" }).end(webp);
       else res.writeHead(200, { "content-type": "application/octet-stream" }).end(png);
       return;
     }
@@ -92,14 +130,26 @@ const mock = createServer(async (req, res) => {
         res.writeHead(503).end();
         return;
       }
-      if (prompt.request === "Проверка квоты") {
+      if (prompt.request === "Проверка квоты" || (prompt.task === "describe_sticker" && rejectNextStickerDescription)) {
+        if (prompt.task) rejectNextStickerDescription = false;
         res.writeHead(429, { "x-test-ai-code": "3036" }).end();
         return;
       }
-      const contentOut = prompt.reaction_emojis ? prompt.message === "Недопустимый ответ" ? "🌟" : "❤️"
-        : prompt.web_source ? "Вот разбор файла."
-        : image && prompt.prior_turns?.at(-1)?.text === "[стикер]" ? "Вижу тестовый стикер."
-        : image ? "Вижу тестовую фотографию." : "<think>Скрыто.</think> Это ответ ИИ.";
+      if (memoryInference) {
+        const inferred = memoryInference({ input: payload.input, prompt });
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(inferred));
+        return;
+      }
+      const webSource = prompt.web_source;
+      const contentOut = prompt.task === "describe_sticker" ? stickerDescription
+        : prompt.reaction_emojis ? prompt.message === "Недопустимый ответ" ? "🌟" : "❤️"
+        : webSource ? prompt.request === "Что делает этот файл?" ? webModelReply
+          : `Вот разбор файла.\n\nИсточник: ${webSource.url}${webSource.truncated ? " (прочитано только начало файла)" : ""}`
+        : prompt.sticker_description ? stickerReply
+        : image ? photoReply
+        : prompt.request === "Сохрани дословный ответ модели" ? exactReply
+        : prompt.request === "Как называется наш проект?" && prompt.remembered?.some(({ key }) => key === "project") ? "Проект называется «Маяк»."
+        : "<think>Скрыто.</think>Это ответ ИИ.";
       const choice = prompt.request === "Проверка лимита токенов"
         ? { finish_reason: "length", message: { content: null, reasoning_content: "Не показывать" } }
         : { message: { content: contentOut, reasoning_content: "Не показывать" } };
@@ -108,8 +158,15 @@ const mock = createServer(async (req, res) => {
     }
     let result = true;
     if (method === "getMe") result = bot;
-    else if (method === "getChatMember") result = { user: { ...user, id: payload.user_id }, status: payload.user_id === admin.id ? "administrator" : "member" };
-    else if (method === "getChat") result = { ...group, id: payload.chat_id, available_reactions: chatReactions.get(payload.chat_id) };
+    else if (method === "getChatMember") {
+      memberLookups.push(payload);
+      const lookup = memberResults.get(memberKey(payload.chat_id, payload.user_id));
+      if (lookup === null) {
+        res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ ok: false, error_code: 400, description: "user not found" }));
+        return;
+      }
+      result = lookup ?? { user: { ...user, id: payload.user_id }, status: payload.user_id === admin.id ? "administrator" : "member" };
+    } else if (method === "getChat") result = { ...group, id: payload.chat_id, available_reactions: chatReactions.get(payload.chat_id) };
     else if (method === "setMessageReaction") {
       reactions.push(payload);
       if (rejectedReactions.has(payload.message_id)) {
@@ -120,6 +177,7 @@ const mock = createServer(async (req, res) => {
       files.push(payload.file_id);
       result = { file_id: payload.file_id, file_unique_id: payload.file_id,
         file_path: payload.file_id === "invalid-path" ? "photos/../secret.png"
+          : payload.file_id.startsWith("document-") ? `documents/${payload.file_id}.png`
           : payload.file_id.startsWith("sticker-") ? `stickers/${payload.file_id}.${payload.file_id.endsWith("preview") ? "png" : "webp"}`
           : `photos/${payload.file_id}.png` };
     } else if (method === "sendMessage") {
@@ -167,8 +225,8 @@ async function waitFor(predicate) {
   }
   assert.fail("timed out waiting for background AI reply");
 }
-async function aiReply(update, prompt, target = update.message.message_id, expected = "Это ответ ИИ.") {
-  const index = calls.length;
+async function aiReply(update, prompt, target = update.message.message_id, expected = "Это ответ ИИ.", visionCalls = 0) {
+  const index = calls.length + visionCalls;
   const count = sent.length;
   assert.equal(await send(update), undefined, "acknowledge the webhook without an immediate Telegram reply");
   await waitFor(() => calls.length > index);
@@ -182,7 +240,9 @@ async function aiReply(update, prompt, target = update.message.message_id, expec
   if (prompt.quoted_message) {
     const original = update.message.reply_to_message;
     assert.equal(actual.current_author, update.message.from.first_name);
-    assert.equal(actual.reply_to.author, original.from.first_name);
+    assert.equal(actual.current_author_id, update.message.from.id);
+    assert.equal(actual.reply_to.author, prompt.quoted_author ?? original.from.first_name);
+    assert.equal(actual.reply_to.author_id, original.from.id);
     assert.equal(actual.reply_to.message_id, original.message_id);
     if (original.from.id === bot.id) {
       assert.equal(actual.reply_to.speaker, "assistant");
@@ -225,6 +285,36 @@ try {
     assert.equal(sent.length, count + 1);
     return sent[count].text;
   };
+  const askForMemory = async (delivery, { request = delivery.message.text, name = "remember", args, result = "saved", answer = "Так и запишем, увы." } = {}) => {
+    const before = calls.length;
+    memoryInference = ({ input, prompt }) => {
+      assert.equal(prompt.request, request);
+      const last = input.messages.at(-1);
+      if (last.role === "tool") {
+        assert.equal(input.tools, undefined, "the model can make only one memory change per turn");
+        assert.deepEqual(JSON.parse(last.content), {
+          result,
+          ...(result === "saved" ? { entry: args } : {}),
+          ...(result === "removed" ? { removed_key: args.key } : {}),
+        });
+        return completion(answer);
+      }
+      if (!name) {
+        assert.equal(input.tools, undefined, "a disabled or private memory request cannot change group memory");
+        return completion(answer);
+      }
+      assert.deepEqual(input.tools.map(({ function: descriptor }) => descriptor.name), [name]);
+      return { choices: [{ message: { content: null, tool_calls: [{
+        type: "function", id: "memory_1", function: { name, arguments: JSON.stringify(args) },
+      }] } }] };
+    };
+    try {
+      await aiReply(delivery, { request }, undefined, answer, name ? 1 : 0);
+    } finally {
+      memoryInference = undefined;
+    }
+    assert.equal(calls.length, before + (name ? 2 : 1));
+  };
   assert.match(await aiStatus(), /Режим болтовни в этом чате: off/u);
   assert.match((await send(command("/babble"))).text, /выключена/u);
   assert.equal(await send(command("/babblesettings ai")), undefined, "members cannot enable AI");
@@ -241,6 +331,7 @@ try {
   await aiReply(command("/babble"), {});
   const asked = command("/babble@test_bot Почему небо голубое?");
   await aiReply(asked, { request: "Почему небо голубое?" });
+  assert.deepEqual(calls.at(-1).prompt.addressee, { speaker: "assistant", reason: "command" });
   assert.equal(await send({ ...asked, update_id: 99999 }), undefined, "duplicate delivery is ignored");
   await aiReply(command("/babble Ещё вопрос?"), { request: "Ещё вопрос?" });
 
@@ -265,10 +356,14 @@ try {
   assert.match((await send(command("/babble Вопрос", from(206)), { "x-test-ai-setup": "missing" })).text, /ИИ сейчас недоступен/u);
   assert.equal(calls.length, before);
 
-  const mentioned = "@test_bot Привет!";
-  await aiReply(update(mentioned, { ...from(208), entities: [{ type: "mention", offset: 0, length: 9 }] }), { request: mentioned });
+  const mentioned = "👋 @test_bot а ты согласен?";
+  await aiReply(update(mentioned, { ...from(208), reply_to_message: original, entities: [{ type: "mention", offset: 3, length: 9 }] }),
+    { request: mentioned, quoted_message: original.text });
+  assert.deepEqual(calls.at(-1).prompt.addressee, { speaker: "assistant", reason: "mention" });
+  assert.notEqual(calls.at(-1).prompt.reply_to.speaker, "assistant", "a quote from another user is context, not the addressee");
   await aiReply(update("И что?", { ...from(209), reply_to_message: { ...original, from: bot } }),
     { request: "И что?", quoted_message: original.text });
+  assert.deepEqual(calls.at(-1).prompt.addressee, { speaker: "assistant", reason: "reply" });
   await aiReply(command("/babble Это ты?", { reply_to_message: { ...original, from: { ...bot, id: 2, first_name: "OtherBot" } } }),
     { request: "Это ты?", quoted_message: original.text });
   const afterAll = calls.length;
@@ -278,40 +373,45 @@ try {
   await aiReply(command("/babble Проверка недоступности", from(211)), { request: "Проверка недоступности" }, undefined, "ИИ сейчас недоступен. Попробуйте позже.");
   await aiReply(command("/babble Проверка квоты", from(213)), { request: "Проверка квоты" }, undefined, "Дневная квота Workers AI исчерпана. Попробуйте завтра.");
   await aiReply(command("/babble Проверка лимита токенов", from(214)), { request: "Проверка лимита токенов" }, undefined, "ИИ сейчас недоступен. Попробуйте позже.");
-  await send(command("/babblesettings markov", { from: admin }));
-  const beforeMarkov = calls.length;
-  assert.match((await send(command("/babble Марков?"))).text, /учится: 0\//u);
-  assert.equal(calls.length, beforeMarkov, "Markov does not fall back to AI during warmup");
+  const beforeOff = calls.length;
   await send(command("/babblesettings off", { from: admin }));
   assert.match(await aiStatus(), /Режим болтовни в этом чате: off/u);
   assert.match((await send(command("/babble Вопрос", from(212)))).text, /выключена/u);
-  assert.equal(calls.length, beforeMarkov);
+  assert.equal(calls.length, beforeOff);
 
   const privateChat = { id: user.id, type: "private", first_name: user.first_name };
   const dm = command("/babble Сколько дней?", { chat: privateChat });
   await aiReply(dm, { request: "Сколько дней?" });
   assert.equal(await send({ ...dm, update_id: 99998 }), undefined, "private replays are ignored");
 
-  const seedLegacy = async (chat, mode, samples = 0) => {
+  const upgradeLegacy = async (chat, mode, previous, seedMemory = false) => {
     const response = await worker.fetch("/test/legacy", {
       method: "POST",
       headers: { "content-type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "test" },
-      body: JSON.stringify({ chatId: chat.id, mode, samples }),
+      body: JSON.stringify({ chatId: chat.id, mode, previous, seedMemory }),
     });
     assert.equal(response.status, 200);
+    const migrated = await response.json();
+    assert.deepEqual(migrated.remainingKeys, [], "old mode, model, and usage keys are cleaned up");
+    return migrated;
   };
   const oldQuestions = { ...group, id: group.id - 1 };
   const oldMarkov = { ...group, id: group.id - 2 };
   const oldAll = { ...group, id: group.id - 3 };
-  await seedLegacy(oldQuestions, "questions");
-  await seedLegacy(oldMarkov, "questions", 5);
-  await seedLegacy(oldAll, "all", 5);
+  const currentAi = { ...group, id: group.id - 5 };
+  await upgradeLegacy(oldQuestions, "questions");
+  await upgradeLegacy(oldMarkov, "all", "markov");
+  await upgradeLegacy(oldAll, "all");
+  const retained = await upgradeLegacy(currentAi, "questions", "ai", true);
+  assert.deepEqual(retained.history, [2], "migration prunes history outside the new window but keeps recent history");
+  assert.equal(retained.notes, 200, "migration trims existing notes over the per-chat cap");
   assert.match(await aiStatus({ chat: oldQuestions }), /Режим болтовни в этом чате: off/u, "don't widen question-only AI");
-  assert.match(await aiStatus({ chat: oldMarkov }), /учится: 5\//u, "old Markov state is preserved");
-  assert.match(await aiStatus({ chat: oldAll }), /Режим болтовни в этом чате: ai/u, "full AI takes precedence in a legacy conflict");
+  assert.match(await aiStatus({ chat: oldMarkov }), /Режим болтовни в этом чате: off/u, "don't opt Markov chats into AI");
+  assert.match(await aiStatus({ chat: oldAll }), /Режим болтовни в этом чате: ai/u, "keep legacy full AI opt-in");
+  assert.match(await aiStatus({ chat: currentAi }), /Режим болтовни в этом чате: ai/u, "keep current AI opt-in");
   await aiReply(command("/babble", { chat: oldAll }), {});
   await send(command("/babblesettings markov", { chat: oldAll, from: admin }));
-  assert.match(await aiStatus({ chat: oldAll }), /учится: 5\//u, "previously trained state survives AI mode");
+  assert.match(await aiStatus({ chat: oldAll }), /Режим болтовни в этом чате: ai/u, "retired options don't change mode");
 
   await send(command("/babblesettings ai", { from: admin }));
   const beforeBurst = calls.length;
@@ -334,9 +434,9 @@ try {
   await send(command("/babblesettings memory on", asAdmin));
   assert.equal(await send(picture), undefined);
   assert.equal(await send(update("Обычный ответ на фото", { chat: visionChat, ...topic, reply_to_message: picture.message })), undefined);
-  assert.equal(files.length, 0, "ordinary photos and replies without commands are not downloaded");
+  assert.equal(files.length, 0, "ordinary group photos need to address the bot or use proactive memory");
   const beforeVision = calls.length;
-  assert.match(await aiStatus({ chat: visionChat }), /Просмотр фото: включён/u, "vision is enabled without an opt-in command");
+  assert.match(await aiStatus({ chat: visionChat }), /Просмотр фото и стикеров: включён/u, "vision is enabled without an opt-in command");
   assert.match((await send(visionCommand(), { "x-test-ai-setup": "text-only" })).text, /Просмотр фото недоступен/u);
   for (const denied of [
     { ...picture.message, has_protected_content: true },
@@ -356,7 +456,7 @@ try {
   assert.equal(photoAnswer.message_thread_id, 44);
   assert.deepEqual(files, ["preview"]);
   assert.deepEqual(downloads, ["preview.png"]);
-  assert.deepEqual(calls[beforeVision].image, { type: "image_url", image_url: { url: `data:image/png;base64,${png.toString("base64")}` } });
+  assert.deepEqual(calls[beforeVision].image, imagePart("png", png));
   assert.equal(calls[beforeVision].input.tools, undefined);
   assert.equal(await send({ ...photoQuestion, update_id: nextMessage++ }), undefined);
   assert.equal(files.length, 1, "Telegram retries don't download again");
@@ -364,12 +464,6 @@ try {
   await aiReply(command("/babble Проверка памяти фото", { chat: visionChat, ...topic }), { request: "Проверка памяти фото" });
   assert.doesNotMatch(JSON.stringify(calls[followupCall].input), /Что на этом фото\?|Вижу тестовую фотографию|data:image/u);
 
-  const mentionedPhoto = update(undefined, { ...topic, chat: visionChat, photo: previews, caption: "@test_bot Привет",
-    caption_entities: [{ type: "mention", offset: 0, length: 9 }] });
-  const mentionCall = calls.length;
-  await aiReply(mentionedPhoto, { request: mentionedPhoto.message.caption });
-  assert.equal(calls[mentionCall].image, undefined, "ordinary mentions do not load photos");
-  assert.equal(files.length, 1);
   const quotedText = update("Это только текст", { chat: visionChat, ...topic, reply_to_message: picture.message });
   const nestedPhotoCall = calls.length;
   await aiReply(visionCommand("Уточни", quotedText.message), { request: "Уточни", quoted_message: quotedText.message.text });
@@ -441,6 +535,103 @@ try {
   const dmCaption = update(undefined, { chat: privateChat, photo: [size("dm-caption")], caption: "/babble Что видно?" });
   await aiReply(dmCaption, { request: "Что видно?" }, dmCaption.message.message_id, "Вижу тестовую фотографию.");
   assert.equal(files.at(-1), "dm-caption");
+  await aiReply(dmPicture, {}, undefined, photoReply);
+  assert.deepEqual(calls.at(-1).image, imagePart("png", png), "a plain DM photo needs no command");
+  const beforeAutomaticPhotos = calls.length;
+  assert.equal(await send({ ...dmPicture, update_id: nextMessage++ }), undefined);
+  assert.equal(await send(update(undefined, { chat: privateChat, photo: previews }), { "x-test-ai-setup": "text-only" }), undefined);
+  assert.equal(await send(update(undefined, { chat: privateChat, photo: previews, caption: "/other@another_bot",
+    caption_entities: [{ type: "bot_command", offset: 0, length: 18 }] })), undefined);
+
+  const photoFields = { chat: visionChat, ...topic };
+  const photoBotParent = { ...original, ...photoFields, from: bot };
+  const addressedPhoto = (fields = {}) => update(undefined, { ...photoFields, photo: previews, reply_to_message: photoBotParent, ...fields });
+  assert.equal(await send(addressedPhoto()), undefined, "vision off also stops automatic photo replies");
+  await send(command("/babblesettings vision on", asAdmin));
+  assert.equal(await send(addressedPhoto({ has_protected_content: true })), undefined);
+  assert.equal(await send(addressedPhoto({ forward_origin: { type: "hidden_user", date: 1, sender_user_name: "Гость" } })), undefined);
+  assert.equal(calls.length, beforeAutomaticPhotos, "protected, opted-out, unsupported, forwarded, and retried photos don't reach AI");
+  const photoMention = [{ type: "mention", offset: 0, length: 9 }];
+  const mentionedPhoto = update(undefined, { ...photoFields, photo: previews, caption: "@test_bot Привет", caption_entities: photoMention });
+  await aiReply(mentionedPhoto, { request: mentionedPhoto.message.caption }, undefined, photoReply);
+  assert.deepEqual(calls.at(-1).image, imagePart("png", png), "include the attachment when the caption mentions the bot");
+  const directPhoto = addressedPhoto();
+  const directAnswer = await aiReply(directPhoto, { quoted_message: photoBotParent.text }, undefined, photoReply);
+  assert.equal(directAnswer.message_thread_id, topic.message_thread_id);
+  assert.deepEqual(calls.at(-1).image, imagePart("png", png), "include the attachment in a captionless reply to the bot");
+  assert.equal(calls.at(-1).prompt.attachment_source, "current_message");
+
+  const imageFile = (file_id, fields = {}) => ({
+    file_id, file_unique_id: file_id, file_name: "screen.png", mime_type: "image/png", file_size: png.length, ...fields,
+  });
+  const fileReply = (document, fields = {}) => addressedPhoto({ photo: undefined, document, ...fields });
+  const attachedFile = imageFile("document-as-file");
+  const botPhoto = { ...photoBotParent, text: undefined, caption: photoBotParent.text, photo: [size("bot-parent-image")] };
+  const fileDelivery = fileReply(attachedFile, { reply_to_message: botPhoto });
+  const beforeFileReply = files.length;
+  await aiReply(fileDelivery, { quoted_message: botPhoto.caption }, undefined, photoReply);
+  assert.deepEqual(files.slice(beforeFileReply), [attachedFile.file_id], "download only the file in the new reply, not the bot's photo");
+  assert.deepEqual(calls.at(-1).image, imagePart("png", png));
+  assert.equal(calls.at(-1).prompt.attachment_source, "current_message");
+  assert.equal(calls.at(-1).input.tools, undefined);
+  const beforeReplay = files.length;
+  assert.equal(await send({ ...fileDelivery, update_id: nextMessage++ }), undefined);
+  assert.equal(files.length, beforeReplay);
+
+  const webpFile = imageFile("document-webp", { mime_type: "application/octet-stream", file_name: "sketch.WEBP" });
+  const fileWithCaption = fileReply(webpFile, { caption: "/babble@TEST_BOT Что на эскизе?" });
+  await aiReply(fileWithCaption, { request: "Что на эскизе?", quoted_message: photoBotParent.text }, undefined, photoReply);
+  assert.deepEqual(calls.at(-1).image, imagePart("webp", webp), "validate file bytes rather than assuming the Telegram path is the format");
+
+  const preview = size("document-thumbnail", 128);
+  const beforeFallback = files.length;
+  await aiReply(fileReply(imageFile("document-large", { file_size: 600_000, thumbnail: preview })),
+    { quoted_message: photoBotParent.text }, undefined, photoReply);
+  assert.deepEqual(files.slice(beforeFallback), [preview.file_id], "known oversized files use their thumbnail without downloading the original");
+  const beforeWide = files.length;
+  await aiReply(fileReply(imageFile("document-wide", { thumbnail: preview })),
+    { quoted_message: photoBotParent.text }, undefined, photoReply);
+  assert.deepEqual(files.slice(beforeWide), ["document-wide", preview.file_id], "check the pixel dimensions of image files before handing them to AI");
+  assert.deepEqual(calls.at(-1).image, imagePart("png", png));
+
+  for (const [file, notice] of [
+    [imageFile("document-wide"), /слишком большое/u],
+    [imageFile("document-invalid"), /Не удалось открыть/u],
+  ]) {
+    const before = { calls: calls.length, sent: sent.length };
+    assert.equal(await send(fileReply(file)), undefined);
+    await waitFor(() => sent.length > before.sent);
+    assert.match(sent[before.sent].text, notice);
+    assert.equal(calls.length, before.calls, "an unusable file is not sent to the model as text or image");
+  }
+  const beforeNonImage = files.length;
+  await aiReply(fileReply(imageFile("document-pdf", { mime_type: "application/pdf", file_name: "report.pdf", thumbnail: preview }),
+    { caption: "Вот отчёт" }), { request: "Вот отчёт", quoted_message: photoBotParent.text });
+  assert.equal(files.length, beforeNonImage, "an unrelated document is not downloaded even if it has a thumbnail");
+  assert.equal(calls.at(-1).image, undefined);
+
+  const crossTopic = { origin: { type: "user", sender_user: bot, date: photoBotParent.date }, chat: visionChat, message_id: photoBotParent.message_id };
+  const otherTopic = addressedPhoto({ photo: [size("cross-topic")], reply_to_message: undefined, external_reply: crossTopic,
+    quote: { text: "Текст из другой темы", position: 0 } });
+  const otherTopicAnswer = await aiReply(otherTopic, {}, undefined, photoReply);
+  assert.equal(otherTopicAnswer.message_thread_id, topic.message_thread_id);
+  assert.equal(files.at(-1), "cross-topic");
+  assert.deepEqual(calls.at(-1).image, imagePart("png", png));
+  assert.doesNotMatch(JSON.stringify(calls.at(-1).input), /Текст из другой темы/u);
+  const beforeDeniedTopics = files.length;
+  for (const external_reply of [
+    { ...crossTopic, chat: group },
+    { ...crossTopic, origin: { ...crossTopic.origin, sender_user: { ...bot, id: 999 } } },
+  ]) {
+    assert.equal(await send(addressedPhoto({ reply_to_message: undefined, external_reply })), undefined);
+  }
+  assert.equal(files.length, beforeDeniedTopics, "external replies to another chat or another bot don't trigger vision");
+
+  const askedByMention = update("@test_bot Что видно?", { ...photoFields, entities: photoMention, reply_to_message: picture.message });
+  await aiReply(askedByMention, { request: askedByMention.message.text, quoted_message: picture.message.caption }, undefined, photoReply);
+  assert.deepEqual(calls.at(-1).image, imagePart("png", png), "include a photo in the immediate reply target");
+  assert.equal(calls.at(-1).prompt.attachment_source, "reply_target");
+
   const stickerChat = { ...group, id: group.id - 20 };
   const stickerFields = { chat: stickerChat, ...topic };
   const makeSticker = (file_id, fields = {}) => ({ ...size(file_id, 8, 48), type: "regular", is_animated: false, is_video: false, ...fields });
@@ -452,32 +643,83 @@ try {
   const heart = { type: "emoji", emoji: "❤" };
   chatReactions.set(stickerChat.id, [heart, { type: "custom_emoji", custom_emoji_id: "1" }]);
   await send(command("/babblesettings ai", adminSticker));
-  const beforeStickers = { calls: calls.length, files: files.length, sent: sent.length };
-  const staticSticker = stickerUpdate(makeSticker("sticker-static"), { reply_to_message: { ...original, chat: stickerChat, from: bot } });
-  assert.equal(await send(staticSticker), undefined);
-  assert.equal(files.length, beforeStickers.files);
-  assert.equal(calls.length, beforeStickers.calls, "no automatic vision in AI mode alone, even replying to the bot");
+  const beforeStickers = { calls: calls.length, files: files.length };
+  assert.equal(await send(stickerUpdate(makeSticker("sticker-unaddressed"))), undefined);
+  assert.equal(files.length, beforeStickers.files, "unaddressed group stickers still need proactive opt-in");
+  const stickerBotParent = { ...original, chat: stickerChat, from: bot };
+  const staticSticker = stickerUpdate(makeSticker("sticker-static"), { reply_to_message: stickerBotParent });
+  await aiReply(staticSticker, { quoted_message: stickerBotParent.text }, undefined, stickerReply, 1);
+  assert.deepEqual(files.slice(beforeStickers.files), ["sticker-static"]);
+  assert.deepEqual(calls[beforeStickers.calls].image, imagePart("webp", webp));
+  assert.deepEqual(calls[beforeStickers.calls].prompt, { task: "describe_sticker" }, "the cache is not influenced by the conversation");
+  assert.equal(calls[beforeStickers.calls].input.max_completion_tokens, 96);
+  assert.equal(calls.at(-1).image, undefined);
+  assert.equal(calls.at(-1).prompt.sticker_description, stickerDescription);
+  assert.equal(calls.at(-1).prompt.attachment_source, "current_message");
+  assert.equal(calls.at(-1).input.tools, undefined);
 
-  async function expectReaction(delivery, target) {
+  const sameSticker = makeSticker("sticker-new-file-id", { file_unique_id: staticSticker.message.sticker.file_unique_id });
+  const repeated = stickerUpdate(sameSticker, { from: admin, reply_to_message: stickerBotParent });
+  await aiReply(repeated, { quoted_message: stickerBotParent.text }, undefined, stickerReply);
+  assert.equal(files.length, beforeStickers.files + 1, "new file IDs for the same sticker reuse the cache");
+  assert.equal(calls.at(-1).image, undefined, "the model sees only text on a cache hit");
+  assert.equal(calls.at(-1).prompt.sticker_description, stickerDescription);
+
+  const directSticker = stickerUpdate(sameSticker, { chat: privateChat, is_topic_message: undefined, message_thread_id: undefined });
+  const beforeDmSticker = calls.length;
+  await aiReply(directSticker, {}, undefined, stickerReply, 1);
+  assert.equal(files.at(-1), sameSticker.file_id, "sticker descriptions are not shared between chats");
+  assert.deepEqual(calls[beforeDmSticker].image, imagePart("webp", webp));
+  assert.equal(await send({ ...directSticker, update_id: nextMessage++ }), undefined);
+  assert.equal(calls.length, beforeDmSticker + 2, "a retried DM sticker is ignored");
+
+  async function expectReaction(delivery, target, visionCalls = 0) {
     const before = { sent: sent.length, calls: calls.length, reactions: reactions.length };
     assert.equal(await send(delivery), undefined);
     await waitFor(() => reactions.length > before.reactions);
     assert.equal(sent.length, before.sent, "reacting never sends a message");
-    assert.equal(calls.length, before.calls + 1);
+    assert.equal(calls.length, before.calls + 1 + visionCalls);
     assert.equal(calls.at(-1).input.tools, undefined);
     assert.deepEqual(reactions.at(-1), { chat_id: target.message.chat.id, message_id: target.message.message_id, reaction: [heart] });
   }
+  const beforeCachedReaction = files.length;
   await expectReaction(stickerCommand(staticSticker), staticSticker);
-  assert.deepEqual(calls.at(-1).prompt, { image_kind: "sticker", reaction_emojis: ["❤"] });
-  assert.deepEqual(calls.at(-1).image, { type: "image_url", image_url: { url: `data:image/webp;base64,${webp.toString("base64")}` } });
-  assert.deepEqual(files.slice(beforeStickers.files), ["sticker-static"]);
-  assert.equal(sent.length, beforeStickers.sent);
+  assert.deepEqual(calls.at(-1).prompt, { image_kind: "sticker", sticker_description: stickerDescription, reaction_emojis: ["❤"] });
+  assert.equal(calls.at(-1).image, undefined);
+  assert.equal(files.length, beforeCachedReaction, "manual reactions also use the warmed description");
+
+  const concurrent = ["sticker-parallel", "sticker-alias"].map((id) => stickerCommand(
+    stickerUpdate(makeSticker(id, { file_unique_id: "parallel" })), "Опиши параллельный стикер"));
+  const beforeConcurrent = { calls: calls.length, files: files.length, downloads: downloads.length, sent: sent.length };
+  holdDownload = new Promise((resolve) => { releaseDownload = resolve; });
+  assert.equal(await send(concurrent[0]), undefined);
+  await waitFor(() => downloads.length > beforeConcurrent.downloads);
+  assert.equal(await send(concurrent[1]), undefined);
+  await delay(30);
+  releaseDownload();
+  holdDownload = undefined;
+  await waitFor(() => sent.length >= beforeConcurrent.sent + 2);
+  assert.deepEqual(files.slice(beforeConcurrent.files), ["sticker-parallel"], "overlapping updates share the sticker download");
+  const concurrentCalls = calls.slice(beforeConcurrent.calls);
+  assert.equal(concurrentCalls.filter(({ image }) => image).length, 1, "only one concurrent update runs vision");
+  assert.equal(concurrentCalls.filter(({ prompt }) => prompt.sticker_description === stickerDescription).length, 2);
+
+  const expired = await worker.fetch("/test/expire-stickers", {
+    method: "POST", headers: { "X-Telegram-Bot-Api-Secret-Token": "test" }, body: JSON.stringify({ chatId: stickerChat.id }),
+  });
+  assert.equal(expired.status, 200);
+  const refreshed = stickerCommand(repeated, "Что на стикере после истечения срока?");
+  const beforeRefresh = files.length;
+  await aiReply(refreshed, { request: "Что на стикере после истечения срока?", quoted_message: "[стикер]" }, undefined, stickerReply, 1);
+  assert.deepEqual(files.slice(beforeRefresh), [sameSticker.file_id], "an expired description is replaced instead of reused");
+
   for (const flag of ["is_animated", "is_video"]) {
-    const preview = stickerUpdate(makeSticker("sticker-original", { [flag]: true, thumbnail: size("sticker-preview", 128) }));
+    const preview = stickerUpdate(makeSticker(`sticker-${flag}`, { [flag]: true, thumbnail: size("sticker-preview", 128) }));
     const describe = stickerCommand(preview, "Опиши стикер");
-    await aiReply(describe, { request: "Опиши стикер", quoted_message: "[стикер]" }, describe.message.message_id, "Вижу тестовый стикер.");
+    const firstCall = calls.length;
+    await aiReply(describe, { request: "Опиши стикер", quoted_message: "[стикер]" }, undefined, stickerReply, 1);
     assert.equal(files.at(-1), "sticker-preview");
-    assert.deepEqual(calls.at(-1).image, { type: "image_url", image_url: { url: `data:image/png;base64,${png.toString("base64")}` } });
+    assert.deepEqual(calls[firstCall].image, imagePart("png", png));
   }
   const noPreview = stickerUpdate(makeSticker("sticker-no-preview", { is_animated: true }));
   const beforeInvalid = { calls: calls.length, files: files.length, sent: sent.length };
@@ -486,6 +728,16 @@ try {
   assert.match(sent.at(-1).text, /нет подходящего неподвижного превью/u);
   assert.equal(files.length, beforeInvalid.files);
   assert.equal(calls.length, beforeInvalid.calls);
+
+  const quotaSticker = stickerUpdate(makeSticker("sticker-quota"));
+  const beforeQuota = { calls: calls.length, files: files.length, sent: sent.length };
+  rejectNextStickerDescription = true;
+  assert.equal(await send(stickerCommand(quotaSticker, "Опиши стикер")), undefined);
+  await waitFor(() => sent.length > beforeQuota.sent);
+  assert.match(sent.at(-1).text, /Дневная квота Workers AI исчерпана/u);
+  assert.equal(calls.length, beforeQuota.calls + 1, "no text inference after a failed description");
+  await aiReply(stickerCommand(quotaSticker, "Опиши стикер"), { request: "Опиши стикер", quoted_message: "[стикер]" }, undefined, stickerReply, 1);
+  assert.deepEqual(files.slice(beforeQuota.files), ["sticker-quota", "sticker-quota"], "failures are not cached");
 
   const textToReact = update("Согласен!", stickerFields);
   const manualReact = stickerCommand(textToReact, "react");
@@ -514,12 +766,13 @@ try {
   assert.equal(await send(stickerCommand(staticSticker, "react")), undefined);
   await send(command("/babblesettings vision on", adminSticker));
   for (const fields of [
-    { chat: privateChat }, { has_protected_content: true }, { date: Math.floor(Date.now() / 1000) - 8 * 60 },
+    { has_protected_content: true }, { date: Math.floor(Date.now() / 1000) - 8 * 60 },
     { forward_origin: { type: "hidden_user", date: 1, sender_user_name: "Гость" } },
+    { via_bot: bot },
   ]) assert.equal(await send(stickerUpdate(makeSticker("sticker-denied"), fields)), undefined);
-  assert.equal(files.length, beforeDisabled, "no download after opt-out, or for unsolicited private, protected, stale, or forwarded stickers");
+  assert.equal(files.length, beforeDisabled, "no download after opt-out, or for protected, stale, forwarded, or via-bot stickers");
   const fresh = stickerUpdate(makeSticker("sticker-fresh"));
-  await expectReaction(fresh, fresh);
+  await expectReaction(fresh, fresh, 1);
   assert.equal(files.at(-1), "sticker-fresh");
   nativeRequests = reactions.length;
   assert.equal(await send({ ...fresh, update_id: nextMessage++ }), undefined);
@@ -527,7 +780,25 @@ try {
   assert.equal(files.length, beforeDisabled + 1, "deduplication and the reaction cooldown run before downloading");
   assert.equal(reactions.length, nativeRequests);
   await aiReply(command("/babble Проверка памяти стикера", stickerFields), { request: "Проверка памяти стикера" });
-  assert.doesNotMatch(JSON.stringify(calls.at(-1).input), /стикер-оригинал|Вижу тестовый стикер|data:image/u);
+  assert.doesNotMatch(JSON.stringify(calls.at(-1).input), /Белый кот|Вижу тестовый стикер|data:image/u);
+
+  const renewed = stickerCommand(staticSticker, "Что на этом стикере?");
+  const beforeRenew = files.length;
+  await aiReply(renewed, { request: "Что на этом стикере?", quoted_message: "[стикер]" }, undefined, stickerReply, 1);
+  assert.deepEqual(files.slice(beforeRenew), ["sticker-static"], "switching vision off clears the chat's sticker cache");
+
+  chatReactions.set(visionChat.id, [heart]);
+  await send(command("/babblesettings memory proactive", asAdmin));
+  const beforeUnaddressedFile = files.length;
+  assert.equal(await send(fileReply(attachedFile, { reply_to_message: undefined, date: Math.floor(Date.now() / 1000) })), undefined);
+  assert.equal(files.length, beforeUnaddressedFile, "ordinary group documents don't trigger proactive vision");
+  const freshPhoto = update(undefined, { ...photoFields, photo: [size("proactive")], date: Math.floor(Date.now() / 1000) });
+  await expectReaction(freshPhoto, freshPhoto);
+  assert.deepEqual(calls.at(-1).image, imagePart("png", png));
+  assert.equal(calls.at(-1).prompt.image_kind, "photo");
+  const afterFreshPhoto = files.length;
+  assert.equal(await send(stickerUpdate(makeSticker("sticker-after-photo"), photoFields)), undefined);
+  assert.equal(files.length, afterFreshPhoto, "automatic photo and sticker reactions share a cooldown");
 
   const webChat = { ...group, id: group.id - 21 };
   const webFields = { chat: webChat, ...topic };
@@ -550,13 +821,17 @@ try {
   assert.equal(await send(webCommand("README", { ...webFields, forward_origin: { type: "hidden_user", date: 1, sender_user_name: "X" } })), undefined);
   assert.equal(webDownloads.length, 0, "no background browsing or opt-in via forwarded or protected commands");
 
+  await askForMemory(update(`Бабл, ${signOff}`, webFields), { args: signature });
   const webRequest = command(`/babble web ${githubPage}#L1 Что делает этот файл?`, { ...webFields, reply_to_message: quote.message });
-  const webReply = await aiReply(webRequest, { request: "Что делает этот файл?" }, webRequest.message.message_id, `Вот разбор файла.\n\nИсточник: ${githubRaw}`);
+  const webReply = await aiReply(webRequest, { request: "Что делает этот файл?" }, webRequest.message.message_id, webModelReply);
+  await send(command("/babblesettings rules clear", { ...webFields, from: admin }));
   assert.equal(webReply.message_thread_id, topic.message_thread_id);
   assert.equal(webReply.link_preview_options.is_disabled, true);
   assert.deepEqual(webDownloads, ["README"]);
   const webCall = calls.at(-1);
-  assert.deepEqual(webCall.prompt, { request: "Что делает этот файл?", web_source: { url: githubRaw, text: webText, truncated: false } });
+  assert.deepEqual(webCall.prompt, {
+    request: "Что делает этот файл?", web_source: { url: githubRaw, text: webText, truncated: false }, remembered: [signature],
+  });
   assert.equal(webCall.input.messages.length, 2);
   assert.equal(webCall.input.tools, undefined);
   assert.equal(await send({ ...webRequest, update_id: nextMessage++ }), undefined);
@@ -589,8 +864,245 @@ try {
   }
   await webNotice(webCommand("README", { chat: { ...privateChat, id: 799 }, ...from(799) }), /Общий дневной лимит/u);
   assert.equal(webDownloads.length, WEB_READ_BOT_LIMIT, "the bot's cap is shared across chats");
+  const ruleChat = { ...group, id: group.id - 22, is_forum: true };
+  const ruleFields = { chat: ruleChat, ...topic };
+  const ruleAdmin = { ...ruleFields, from: admin };
+  const currentMemory = async (option = "") => {
+    await send(command(`/babblesettings rules${option ? ` ${option}` : ""}`, ruleAdmin));
+    return sent.at(-1).text;
+  };
+  const freshTopic = { ...ruleFields, message_thread_id: 87 };
+  const plainRequest = "Сохрани дословный ответ модели";
+  const askIn = (fields, question = plainRequest, expected = exactReply) => aiReply(command(`/babble ${question}`, fields), { request: question }, undefined, expected);
+  await send(command("/babblesettings ai", ruleAdmin));
+  const oldMemory = update("Бабл, запомни: старый текст.", ruleFields);
+  const stored = async (path, chatId = ruleChat.id, extra = {}) => {
+    const res = await worker.fetch(path, {
+      method: "POST", headers: { "X-Telegram-Bot-Api-Secret-Token": "test" }, body: JSON.stringify({ chatId, ...extra }),
+    });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const styleMemory = update(`Бабл, ${signOff}`, ruleFields);
+  const beforeStyleSave = Date.now();
+  await askForMemory(styleMemory, { args: signature });
+  const [initialStyle] = await stored("/test/remembered");
+  assert.equal(initialStyle.key, signature.key);
+  assert.ok(initialStyle.expires_at >= beforeStyleSave + PREFERENCE_TTL_MS && initialStyle.expires_at <= Date.now() + PREFERENCE_TTL_MS);
+  assert.equal(await stored("/test/next-alarm"), initialStyle.expires_at, "expiry is scheduled even with background memory off");
+  assert.equal(await send({ ...styleMemory, update_id: nextMessage++ }), undefined, "duplicate requests are ignored");
+  await askForMemory(oldMemory, { args: { key: "signature", kind: "style", text: "старый текст." }, result: "stale", answer: "Уже есть новая запись." });
+  await askForMemory(update(`Бабл, запомни: ${projectName}`, ruleFields), { args: project, answer: "Запомнил название." });
+  for (let i = 0; i < 7; i++) {
+    await askIn({ ...freshTopic, ...from(800 + i) });
+    assert.deepEqual(calls.at(-1).prompt.remembered, [project, signature]);
+    assert.equal(calls.at(-1).input.tools, undefined, "ordinary replies do not have memory write tools");
+  }
+  await askIn(freshTopic, "Как называется наш проект?", "Проект называется «Маяк».");
+  assert.match(await currentMemory(), /signature \(стиль на 24 ч\.\): заканчивай каждое сообщение словом «увы»/u);
+
+  await send(command("/babblesettings memory on", ruleAdmin));
+  memoryInference = ({ input }) => {
+    assert.deepEqual(input.tools.map(({ function: descriptor }) => descriptor.name), ["chat_history"]);
+    return { choices: [{ message: { content: exactReply, tool_calls: [{
+      type: "function", id: "unexpected_write", function: { name: "remember", arguments: JSON.stringify({ ...signature, text: plainRequest }) },
+    }] } }] };
+  };
+  try {
+    await askIn(freshTopic);
+  } finally {
+    memoryInference = undefined;
+  }
+  assert.match(await currentMemory(), /signature \(стиль на 24 ч\.\): заканчивай каждое сообщение словом «увы»/u, "an unsolicited tool call cannot overwrite memory");
+  await send(command("/babblesettings memory clear", ruleAdmin));
+  await send(command("/babblesettings memory off", ruleAdmin));
+  await askIn(freshTopic);
+  assert.deepEqual(calls.at(-1).prompt.remembered, [project, signature]);
+  for (const chat of [group, privateChat]) {
+    await askIn({ chat });
+    assert.equal(calls.at(-1).prompt.remembered, undefined, "remembered entries do not cross chats");
+  }
+
+  assert.equal(await send(update("End every reply with no", ruleFields)), undefined, "unaddressed text cannot save a memory");
+  for (const fields of [
+    { has_protected_content: true },
+    { forward_origin: { type: "hidden_user", date: 1, sender_user_name: "Пример" } },
+    { entities: [{ type: "blockquote", offset: 0, length: styleMemory.message.text.length }] },
+  ]) assert.equal(await send(update(styleMemory.message.text, { ...ruleFields, ...fields })), undefined);
+  await askForMemory(update("Бабл, запомни: у нас встреча в пятницу.", ruleFields), {
+    args: { key: "meeting", kind: "fact", text: "у нас встреча в субботу." }, result: "invalid", answer: "Не удалось сохранить эту запись.",
+  });
+  await askForMemory(update("Бабл, запомни: наш пароль — пример.", ruleFields), {
+    args: { key: "credential", kind: "fact", text: "наш пароль — пример." }, result: "invalid", answer: "Секреты не сохраняю.",
+  });
+  const botParent = { ...original, ...ruleFields, from: bot };
+  const visionWithMemory = update(undefined, { ...ruleFields, reply_to_message: botParent, photo: previews });
+  await aiReply(visionWithMemory, { quoted_message: botParent.text }, undefined, photoReply);
+  assert.deepEqual(calls.at(-1).prompt.remembered, [project, signature]);
+  assert.equal(calls.at(-1).input.tools, undefined, "vision can read remembered entries but cannot change them");
+  await aiReply(command("/babble Проверка квоты", ruleFields), { request: "Проверка квоты" }, undefined, "Дневная квота Workers AI исчерпана. Попробуйте завтра.");
+  assert.equal(await send(command("/babblesettings rules clear", ruleFields)), undefined, "controls are admin-only");
+  assert.match(await currentMemory(), /signature/u);
+
+  assert.match(await currentMemory("off"), /Память по просьбе: выключена/u);
+  await askForMemory(update("Бабл, запомни: у нас новый девиз.", ruleFields), { name: null, answer: "Запись не изменена." });
+  await askIn(freshTopic);
+  assert.equal(calls.at(-1).prompt.remembered, undefined);
+  assert.match(await currentMemory("on"), /signature/u);
+  const expiredRows = await stored("/test/remembered", ruleChat.id, { expireKey: signature.key });
+  const lastExpiry = expiredRows.find(({ key }) => key === signature.key).expires_at;
+  await askIn(freshTopic);
+  assert.deepEqual(calls.at(-1).prompt.remembered, [project], "only style preferences expire after one day");
+  assert.deepEqual(calls.at(-1).prompt.expired_preferences, { count: 1, last_expired_at: lastExpiry });
+  assert.doesNotMatch(JSON.stringify(calls.at(-1).input), /увы|signature/u, "an expired preference's text and key are not supplied to the model");
+  assert.deepEqual(await stored("/test/remembered"), [{ ...project, expires_at: null }], "expiry removes the wording from storage, even before alarm cleanup");
+  assert.match(await currentMemory(), /Истёкшие пожелания к стилю: 1/u);
+  await askForMemory(update(`Бабл, ${signOff}`, ruleFields), { args: signature });
+  await askForMemory(update("Бабл, забудь правило про подпись.", ruleFields), {
+    name: "forget", args: { key: "signature" }, result: "removed", answer: "Больше не буду так подписываться.",
+  });
+  await askIn(freshTopic);
+  assert.deepEqual(calls.at(-1).prompt.remembered, [project]);
+  const lateMemory = update("Бабл, запомни: поздний пример.", ruleFields);
+  assert.match(await currentMemory("clear"), /Нет сохранённых записей/u);
+  await askForMemory(lateMemory, { args: { key: "late", kind: "fact", text: "поздний пример." }, result: "stale", answer: "Архив уже очищен." });
+  await askIn(freshTopic);
+  assert.equal(calls.at(-1).prompt.remembered, undefined);
+  assert.equal(calls.at(-1).prompt.expired_preferences, undefined, "rules clear removes the expiry summary too");
+
+  const alarmChat = { ...group, id: group.id - 24 };
+  await send(command("/babblesettings ai", { chat: alarmChat, from: admin }));
+  await askForMemory(update(`Бабл, ${signOff}`, { chat: alarmChat }), { args: signature });
+  const [dueStyle] = await stored("/test/remembered", alarmChat.id, { expireKey: signature.key });
+  const alarmResponse = await worker.fetch("/test/memory-alarm", {
+    method: "POST", headers: { "X-Telegram-Bot-Api-Secret-Token": "test" }, body: JSON.stringify({ chatId: alarmChat.id }),
+  });
+  assert.equal(alarmResponse.status, 200);
+  assert.deepEqual(await stored("/test/remembered", alarmChat.id), [], "the alarm archives a preference even if nobody asks for it");
+  await askIn({ chat: alarmChat });
+  assert.deepEqual(calls.at(-1).prompt.expired_preferences, { count: 1, last_expired_at: dueStyle.expires_at });
+
+  const legacyChat = { ...group, id: group.id - 23 };
+  assert.equal((await worker.fetch("/test/legacy-rules", {
+    method: "POST", headers: { "X-Telegram-Bot-Api-Secret-Token": "test" }, body: JSON.stringify({ chatId: legacyChat.id }),
+  })).status, 200);
+  await send(command("/babblesettings ai", { chat: legacyChat, from: admin }));
+  await askIn({ chat: legacyChat });
+  assert.equal(calls.at(-1).prompt.remembered, undefined, "the old paused setting survives migration");
+  await send(command("/babblesettings rules on", { chat: legacyChat, from: admin }));
+  await askIn({ chat: legacyChat });
+  assert.equal(calls.at(-1).prompt.remembered, undefined, "an undated legacy preference is not reactivated on upgrade");
+  assert.equal(calls.at(-1).prompt.expired_preferences.count, 1);
+  assert.deepEqual(await stored("/test/remembered", legacyChat.id), []);
+
+  const tagChat = { ...group, id: group.id - 25, is_forum: true };
+  const tagFields = { ...topic, chat: tagChat };
+  // Telegram IDs can be larger than 32 bits. These two members have the same display name after the rename.
+  const oldAlex = { ...user, id: 4_000_000_030_001, first_name: "Алекс", username: "shared_handle" };
+  const alex = { ...oldAlex, first_name: "Алексей", username: "alex_new" };
+  const namesake = { ...alex, id: alex.id + 1, username: "SHARED_handle" };
+  const alexWithoutHandle = { ...alex, username: undefined };
+  const setMember = (member, status = "member") => memberResults.set(memberKey(tagChat.id, member.id), { user: member, status });
+  const activityRows = async () => (await stored("/test/activity", tagChat.id)).filter(({ user_id }) => user_id >= oldAlex.id);
+  await send(command("/babblesettings ai", { ...tagFields, from: admin }));
+  const legacyActivity = await worker.fetch("/test/legacy-activity", {
+    method: "POST", headers: { "X-Telegram-Bot-Api-Secret-Token": "test" }, body: JSON.stringify({ chatId: tagChat.id, userId: oldAlex.id }),
+  });
+  assert.equal(legacyActivity.status, 200, await legacyActivity.text());
+  assert.deepEqual(await activityRows(), [{ user_id: oldAlex.id, name: "@legacy_handle", username: null, message_count: 7 }]);
+  const legacyRequest = "Бабл, позови @legacy_handle.";
+  await aiReply(update(legacyRequest, tagFields), { request: legacyRequest });
+  assert.equal(calls.at(-1).prompt.tag_targets, undefined, "old leaderboard labels are not verified usernames");
+
+  const oldMessage = update("Проверяю проект.", { ...tagFields, from: oldAlex });
+  const late = update("Старое сообщение пришло позже.", { ...tagFields, from: oldAlex });
+  await send(oldMessage);
+  await send(update("Я тоже здесь.", { ...tagFields, from: namesake }));
+  assert.deepEqual(await activityRows(), [
+    { user_id: alex.id, name: oldAlex.first_name, username: null, message_count: 8 },
+    { user_id: namesake.id, name: namesake.first_name, username: namesake.username, message_count: 1 },
+  ], "case-insensitive handle reuse clears the previous owner without merging activity");
+  await send(update("Поменял ник.", { ...tagFields, from: alex }));
+  await send(late);
+  await send({ ...oldMessage, update_id: nextMessage++ });
+  assert.deepEqual(await activityRows(), [
+    { user_id: alex.id, name: alex.first_name, username: alex.username, message_count: 10 },
+    { user_id: namesake.id, name: namesake.first_name, username: namesake.username, message_count: 1 },
+  ], "late updates and retries do not restore stale identity");
+  setMember(alex);
+  setMember(namesake);
+
+  const tagPrompt = (member) => ({ user_id: member.id, name: member.first_name, username: member.username ?? null });
+  const exactTag = (member, text, label = member.first_name) => ({ type: "text_mention", offset: text.indexOf(label), length: label.length,
+    user: JSON.parse(JSON.stringify(member)),
+  });
+  const askTag = async (request, text, proposed, { fields = tagFields, quote, targets, verified = [], entities, toolText } = {}) => {
+    const before = { lookups: memberLookups.length, calls: calls.length };
+    memoryInference = ({ input, prompt }) => {
+      assert.deepEqual(prompt.tag_targets, targets?.map(tagPrompt));
+      assert.equal(input.tools?.some(({ function: descriptor }) => descriptor.name === "reply_with_mentions") ?? false, !!targets?.length);
+      return proposed ? taggedCompletion(toolText ?? text, proposed, toolText === undefined && targets?.length ? null : text) : completion(text);
+    };
+    try {
+      const reply = await aiReply(update(request, fields), { request, ...quote }, undefined, text);
+      assert.equal(reply.parse_mode, undefined);
+      assert.deepEqual(reply.entities, entities);
+      assert.deepEqual(memberLookups.slice(before.lookups), verified.map((id) => ({ chat_id: fields.chat.id, user_id: id })));
+      assert.equal(calls.length, before.calls + 1, "tagging doesn't buy a second completion");
+      return calls.at(-1).prompt;
+    } finally {
+      memoryInference = undefined;
+    }
+  };
+  const tagQuote = { quoted_message: oldMessage.message.text, quoted_author: alex.first_name };
+  const hello = "  👋 Алексей, есть минутка?\n*Это текст модели.*  ";
+  const quotedTag = await askTag("Бабл, позови автора цитаты.", hello, [{ user_id: alex.id, label: alex.first_name }], {
+    fields: { ...tagFields, from: namesake, reply_to_message: oldMessage.message }, quote: tagQuote,
+    targets: [alex], verified: [alex.id], entities: [exactTag(alex, hello)],
+  });
+  assert.equal(quotedTag.current_author, quotedTag.reply_to.author, "display names can collide");
+  assert.equal(quotedTag.current_author_username, namesake.username);
+  assert.equal(quotedTag.reply_to.author_username, alex.username, "stale inline quotes take the latest name and handle by ID");
+  assert.equal(quotedTag.prior_turns.at(-1).author_id, alex.id);
+  assert.deepEqual(quotedTag.addressee, { speaker: "assistant", reason: "name" });
+
+  const callByHandle = "Бабл, позови @sHaReD_hAnDlE.";
+  const handleReply = "👋 @shared_handle, подойди.";
+  const handleTag = [{ user_id: namesake.id, label: "@shared_handle" }];
+  const bareHandle = { type: "code", offset: 3, length: "@shared_handle".length };
+  await askTag(callByHandle, handleReply, handleTag, { targets: [namesake], verified: [namesake.id], entities: [exactTag(namesake, handleReply, "@shared_handle")] });
+  await askTag(callByHandle, handleReply, handleTag, {
+    toolText: "@shared_handle, это не видимый ответ.", targets: [namesake], verified: [namesake.id],
+    entities: [exactTag(namesake, handleReply, "@shared_handle")],
+  });
+  await askTag(callByHandle, handleReply, undefined, { targets: [namesake], entities: [bareHandle] });
+  await askTag(callByHandle, handleReply, [{ user_id: 9_999_999, label: "@shared_handle" }, { user_id: alex.id, label: "@shared_handle" }], {
+    fields: { ...tagFields, reply_to_message: oldMessage.message }, quote: tagQuote, targets: [namesake, alex], entities: [bareHandle],
+  });
+  setMember({ ...namesake, username: "server_side_rename" });
+  await askTag(callByHandle, handleReply, handleTag, { targets: [namesake], verified: [namesake.id], entities: [bareHandle] });
+  await askTag(callByHandle, hello, [{ user_id: namesake.id, label: namesake.first_name }], { targets: [namesake], verified: [namesake.id] });
+  setMember(namesake, "left");
+  await askTag(callByHandle, handleReply, handleTag, { targets: [namesake], verified: [namesake.id], entities: [bareHandle] });
+  const anotherChat = { ...tagChat, id: tagChat.id - 1 };
+  await send(command("/babblesettings ai", { chat: anotherChat, from: admin }));
+  await askTag(callByHandle, handleReply, handleTag, { fields: { ...tagFields, chat: anotherChat }, entities: [bareHandle] });
+
+  await send(update("Теперь без username.", { ...tagFields, from: alexWithoutHandle }));
+  assert.equal((await activityRows())[0].username, null);
+  const tagByName = "Бабл, позови Алексей.";
+  const tagEntityFields = { ...tagFields, entities: [exactTag(alexWithoutHandle, tagByName)] };
+  setMember(alexWithoutHandle);
+  await askTag(tagByName, hello, [{ user_id: alex.id, label: alex.first_name }], {
+    fields: tagEntityFields, targets: [alexWithoutHandle], verified: [alex.id], entities: [exactTag(alexWithoutHandle, hello)],
+  });
+  memberResults.set(memberKey(tagChat.id, alex.id), null);
+  await askTag(tagByName, hello, [{ user_id: alex.id, label: alex.first_name }], {
+    fields: tagEntityFields, targets: [alexWithoutHandle], verified: [alex.id],
+  });
+
   assert.deepEqual(mockErrors, []);
-  console.log("AI replies, photo and sticker vision, native reactions, bounded GitHub reads, and uncapped text request tests passed.");
+  console.log("AI replies, stable member IDs and tags, automatic media, GitHub reads, and model-managed memory passed.");
 } finally {
   releaseFirst();
   releaseDownload?.();

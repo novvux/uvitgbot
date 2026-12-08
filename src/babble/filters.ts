@@ -26,7 +26,7 @@ export function normalizeKeyword(input: string): string | undefined {
 }
 
 export function matchesKeyword(text: string, keyword: string): boolean {
-  return ` ${words(text).join(" ")} `.includes(` ${keyword} `);
+  return words(text).join(" ").includes(keyword);
 }
 
 export function listFilters(kv: Kv, now: number): KeywordFilter[] {
@@ -38,11 +38,14 @@ export function listFilters(kv: Kv, now: number): KeywordFilter[] {
   return active;
 }
 
-export function matchFilter(kv: Kv, text: string, now: number): KeywordFilter | undefined {
-  const filters = listFilters(kv, now);
+export function findMatchingFilter(filters: readonly KeywordFilter[], text: string): KeywordFilter | undefined {
   if (!filters.length) return;
-  const normalized = ` ${words(text).join(" ")} `;
-  return filters.find(({ keyword }) => normalized.includes(` ${keyword} `));
+  const normalized = words(text).join(" ");
+  return filters.find(({ keyword }) => normalized.includes(keyword));
+}
+
+export function matchFilter(kv: Kv, text: string, now: number): KeywordFilter | undefined {
+  return findMatchingFilter(listFilters(kv, now), text);
 }
 
 export function editFilter(kv: Kv, action: FilterAction, source: KeywordFilter["source"], now: number): FilterResult {
@@ -92,7 +95,7 @@ export const FILTER_TOOLS = (["add", "remove"] as const).map((op) => ({
   function: {
     name: `filter_${op}`,
     description: op === "add"
-      ? "Watch a specific word or short phrase observed in the group's conversation. A future match may invite the chat model to speak."
+      ? "Watch a specific substring observed in the group's conversation. A future match, even inside a word, may invite the chat model to speak."
       : "Stop watching an obsolete filter that you created. Do not remove a filter just because you would skip one match.",
     parameters: {
       type: "object",

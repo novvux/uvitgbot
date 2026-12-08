@@ -1,11 +1,13 @@
-import type { Message } from "grammy/types";
+import type { Message, User } from "grammy/types";
 
-export type Speaker = { author: string; author_id: number | null };
+export type MemberIdentity = { user_id: number; name: string; username: string | null };
+export type Speaker = { author: string; author_id: number | null; author_username?: string | null };
 
 export type MemoryInput = Speaker & {
   topic: number;
   text: string;
   reply_to_id: number | null;
+  recipient_id?: number | null; // For assistant turns: the user we answered, not necessarily the quoted author.
   kind: "user" | "bot" | "prompt" | "other_bot";
 };
 export type HistoryMessage = MemoryInput & { message_id: number };
@@ -13,8 +15,9 @@ export type HistoryMessage = MemoryInput & { message_id: number };
 export type ReplyAnchor = { id: number; inline?: HistoryMessage } | null;
 export const REPLY_CHAIN_LIMIT = 8;
 export const HISTORY_TEXT_LIMIT = 500;
+export const AUTHOR_NAME_LIMIT = 60;
 
-const PRIVATE_ENTITY = new Set(["url", "text_link", "email", "phone_number", "code", "pre", "spoiler"]);
+const PRIVATE_ENTITY = new Set(["url", "text_link", "email", "phone_number", "code", "pre", "spoiler", "blockquote", "expandable_blockquote"]);
 export const PRIVATE_TEXT = /https?:\/\/|tg:\/\/|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\d(?:[ ()-]*\d){8,}/iu;
 export const scrub = (text: string) => text.replace(/[\s\x00-\x1f]+/gu, " ").trim();
 
@@ -22,10 +25,18 @@ export function topicOf(message: Message): number {
   return message.is_topic_message ? message.message_thread_id ?? 0 : 0;
 }
 
+export function memberIdentity(user: User): MemberIdentity {
+  return {
+    user_id: user.id,
+    name: scrub(`${user.first_name} ${user.last_name ?? ""}`) || "Неизвестный автор",
+    username: user.username && /^[a-zA-Z0-9_]{1,32}$/u.test(user.username) ? user.username : null,
+  };
+}
+
 export function speakerOf(message: Message): Speaker {
-  const from = message.from;
-  const author = scrub(`${from?.first_name ?? ""} ${from?.last_name ?? ""}`).slice(0, 60) || "Неизвестный автор";
-  return { author, author_id: message.sender_chat ? null : from?.id ?? null };
+  if (!message.from || message.sender_chat) return { author: "Неизвестный автор", author_id: null };
+  const { name, user_id, username } = memberIdentity(message.from);
+  return { author: name.slice(0, AUTHOR_NAME_LIMIT), author_id: user_id, author_username: username };
 }
 
 export function safeParent(message: Message): Message | undefined {
@@ -68,7 +79,7 @@ export function quotedTurn(message: Message, text: string, ownBotId: number): Hi
   };
 }
 
-export function assistantTurn(topic: number, replyTo: number, answer: string): MemoryInput | undefined {
+export function assistantTurn(topic: number, replyTo: number, answer: string, recipientId: number | null): MemoryInput | undefined {
   const text = scrub(answer).slice(0, HISTORY_TEXT_LIMIT);
-  if (text && !PRIVATE_TEXT.test(text)) return { topic, author: "Бот", author_id: null, text, reply_to_id: replyTo, kind: "bot" };
+  if (text && !PRIVATE_TEXT.test(text)) return { topic, author: "Бот", author_id: null, text, reply_to_id: replyTo, recipient_id: recipientId, kind: "bot" };
 }

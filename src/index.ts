@@ -3,14 +3,16 @@ import type { Message, Update, UserFromGetMe } from "grammy/types";
 import type { Env } from "./types";
 import type { BotContext } from "./commands/types";
 import { commandIndex, registerCommands } from "./commands";
+import { callsBabbleByName, looksLikeBabbleFollowUp } from "./babble/address";
+import { babbleAiModel } from "./babble/ai";
 import { replyBabble } from "./babble/command";
-import { trainingWords } from "./babble/markov";
-import { queueStickerReaction } from "./babble/reactions";
-import { HISTORY_TEXT_LIMIT, memoryInput } from "./babble/thread";
+import { queueMediaReaction } from "./babble/reactions";
+import { rememberIntent } from "./babble/rules";
+import { babbleMedia, canSeeIncomingMedia } from "./babble/vision";
+import { HISTORY_TEXT_LIMIT, memberIdentity, memoryInput } from "./babble/thread";
 import type { FilterTrigger } from "./babble/filters";
 import { TOP_CALLBACK_PREFIX, handleTopCallback } from "./commands/top";
 import { handleSetup } from "./setup";
-import { userName } from "./utils/user";
 
 export { ChatActivity } from "./storage/activity";
 export { DailyPhoto } from "./storage/daily-photo";
@@ -29,30 +31,35 @@ function commandName(message?: Message) {
   return message.text.slice(1, entity.length).split("@", 1)[0];
 }
 
-// grammY routes text commands, not commands in media captions. Only /babble can opt a photo in here.
-function photoCommand(message?: Message) {
+// grammY routes text commands; recognize /babble in image captions explicitly.
+function imageCommand(message?: Message) {
   // A forwarded caption may contain someone else's command; require a new reply instead.
-  if (!message?.photo?.length || message.forward_origin || message.text !== undefined || !message.caption) return;
+  if (!message?.caption || message.forward_origin || message.text !== undefined) return;
   const token = /^\/babble(?:@([A-Za-z0-9_]+))?(?=\s|$)/u.exec(message.caption);
-  if (!token) return;
+  if (!token || !babbleMedia(message)) return;
   return { username: token[1]?.toLowerCase(), args: message.caption.slice(token[0].length).trim() };
 }
 
 // When identity isn't cached, only check whether the message could address us.
-function addressesBot(message: Message, bot?: UserFromGetMe): boolean {
-  const recipient = message.reply_to_message?.from;
-  if (recipient?.is_bot && (!bot || recipient.id === bot.id)) return true;
-
+function telegramBotAddress(message: Message, bot?: UserFromGetMe): "mention" | "reply" | undefined {
   const text = message.text ?? message.caption;
   const entities = message.text === undefined ? message.caption_entities : message.entities;
-  return entities?.some((entity) => {
+  if (entities?.some((entity) => {
     if (entity.type === "text_mention") {
       return entity.user.is_bot && (!bot || entity.user.id === bot.id);
     }
     // Telegram entity offsets are in UTF-16 code units, like JS string indices.
     return entity.type === "mention" && text !== undefined && (!bot ||
       text.slice(entity.offset, entity.offset + entity.length).toLowerCase() === `@${bot.username.toLowerCase()}`);
-  }) ?? false;
+  })) return "mention";
+
+  const external = message.external_reply;
+  // Cross-topic replies can address this bot, but the quote isn't imported as local history.
+  const externalSender = !message.reply_to_message && external?.origin.type === "user" &&
+    external.chat?.id === message.chat.id && (external.message_id ?? 0) > 0
+    ? external.origin.sender_user : undefined;
+  const recipient = message.reply_to_message?.from ?? externalSender;
+  if (recipient?.is_bot && (!bot || recipient.id === bot.id)) return "reply";
 }
 
 export default {
@@ -95,30 +102,40 @@ export default {
 
     const message = update?.message;
     const from = message?.from;
-    const photoRequest = photoCommand(message);
-    const requestedCommand = photoRequest ? "babble" : commandName(message ?? update?.channel_post);
+    const imageRequest = imageCommand(message);
+    const requestedCommand = imageRequest ? "babble" : commandName(message ?? update?.channel_post);
     const command = requestedCommand === undefined ? undefined : commandIndex.get(requestedCommand);
     const topCallback = update?.callback_query?.data?.startsWith(TOP_CALLBACK_PREFIX) === true;
     const babbleCommand = command?.name === "babble" || command?.name === "babblesettings";
+    const captionCommand = message?.caption_entities?.some(({ type, offset }) => type === "bot_command" && offset === 0);
+    const cache = cachedBotInfo;
+    const botInfo = cache && cache.token === env.BOT_TOKEN && cache.apiRoot === env.TELEGRAM_API_ROOT
+      ? cache.info : undefined;
     let newGroupMessage: boolean | undefined;
+    let calledByName = false;
+    let follows: number | undefined;
     let filter: FilterTrigger | undefined;
     // /top is read-only so asking for the ranking doesn't change it.
     if (
       command?.name !== "top" && message && from && !from.is_bot && !message.sender_chat &&
       message.message_id > 0 && (message.chat.type === "group" || message.chat.type === "supergroup")
     ) {
-      const name = userName(from).replace(/\s+/g, " ").trim() || "unknown";
-      // The group's object only trains in Markov mode.
-      const words = message.text && !message.entities?.length && !message.forward_origin && !message.via_bot &&
-        !message.has_protected_content ? trainingWords(message.text) : undefined;
+      const text = message.text ?? message.caption;
+      const conversational = requestedCommand === undefined && !captionCommand;
+      calledByName = conversational && callsBabbleByName(message);
       try {
-        const history = requestedCommand === undefined ? memoryInput(message) : undefined;
-        const text = message.text ?? message.caption;
+        // Explicit memory requests go to the addressed chat model, not the reader or keyword filters.
+        const addressed = calledByName || !!telegramBotAddress(message, botInfo);
+        const intent = conversational && rememberIntent(message.text);
+        const history = conversational && !(addressed && intent) && env.AI && babbleAiModel(env.BABBLE_AI_MODEL)
+          ? memoryInput(message, calledByName ? text : undefined) : undefined;
+        const tryFollowUp = !!history && !addressed && !intent && looksLikeBabbleFollowUp(message);
         const fullText = history && text && text.length > HISTORY_TEXT_LIMIT ? text : undefined;
         const result = await env.CHAT_ACTIVITY.getByName(String(message.chat.id))
-          .record(message.message_id, from.id, name, message.date, words, history, fullText);
+          .record(message.message_id, memberIdentity(from), message.date, history, fullText, tryFollowUp);
         newGroupMessage = result.added;
-        filter = env.AI ? result.filter : undefined;
+        follows = result.follows;
+        filter = result.filter;
       } catch (err) {
         // Retry ordinary updates, but don't let stats storage block moderation.
         if (!command || babbleCommand) throw err;
@@ -127,17 +144,14 @@ export default {
     }
 
     if (babbleCommand && newGroupMessage === false) return new Response();
-    if (!command && !topCallback && message?.sticker) {
-      // Stickers never trigger automatic text replies, including as replies to the bot.
-      if (newGroupMessage) await queueStickerReaction(message, env, execution);
-      return new Response();
-    }
 
-    const cache = cachedBotInfo;
-    const botInfo = cache && cache.token === env.BOT_TOKEN && cache.apiRoot === env.TELEGRAM_API_ROOT
-      ? cache.info : undefined;
-    if (!command && !topCallback && (requestedCommand !== undefined || !newGroupMessage || !message || (!filter && !addressesBot(message, botInfo)))) {
-      return new Response();
+    const privateMedia = message?.chat?.type === "private" && canSeeIncomingMedia(message, env);
+    if (!command && !topCallback) {
+      if (requestedCommand !== undefined || captionCommand || !message || (!newGroupMessage && !privateMedia)) return new Response();
+      if (!privateMedia && !calledByName && follows === undefined && !filter && !telegramBotAddress(message, botInfo)) {
+        await queueMediaReaction(message, env, execution);
+        return new Response();
+      }
     }
 
     const bot = new Bot<BotContext>(env.BOT_TOKEN, {
@@ -155,16 +169,19 @@ export default {
     if (topCallback) {
       bot.catch((err) => console.error("activity dashboard error:", err.error));
       bot.on("callback_query:data", (ctx) => handleTopCallback(ctx, env));
-    } else if (photoRequest) {
+    } else if (imageRequest) {
       bot.on("message", async (ctx) => {
-        if (!photoRequest.username || photoRequest.username === ctx.me.username.toLowerCase()) {
-          await replyBabble(ctx, env, photoRequest.args);
+        if (!imageRequest.username || imageRequest.username === ctx.me.username.toLowerCase()) {
+          await replyBabble(ctx, env, imageRequest.args);
         }
       });
     } else if (command) registerCommands(bot, env);
     else bot.on("message", async (ctx) => {
-      if (addressesBot(ctx.message, ctx.me)) await replyBabble(ctx, env);
+      const kind = privateMedia ? "private" : calledByName ? "name" : telegramBotAddress(ctx.message, ctx.me);
+      if (kind) await replyBabble(ctx, env, undefined, undefined, { kind });
+      else if (follows !== undefined) await replyBabble(ctx, env, undefined, undefined, { kind: "follow_up", follows });
       else if (filter) await replyBabble(ctx, env, undefined, filter);
+      else if (newGroupMessage) await queueMediaReaction(ctx.message, env, execution);
     });
 
     let response = new Response();

@@ -2,44 +2,43 @@ import type { Context } from "grammy";
 import type { Command } from "../commands/types";
 import type { Env } from "../types";
 import { AI_TIMEOUT_MS, babbleAiModel, supportsBabbleVision } from "./ai";
-import { BABBLE_WARMUP } from "./markov";
 import type { BabbleSettings } from "./storage";
-import { MAX_FILTER_CONTEXT_LENGTH, matchesKeyword } from "./filters";
+import { findMatchingFilter, MAX_FILTER_CONTEXT_LENGTH } from "./filters";
 import type { FilterAction, FilterOutcome, FilterResult } from "./filters";
 import type { MemoryMode } from "./memory";
+import type { ExpiredPreferences } from "./preferences";
 import { babbleReaderModel } from "./reader";
+import { babbleStyleText } from "./style";
+import type { StylePreference } from "./style";
 
 const USAGE = [
-  "/babblesettings markov — учиться на сообщениях группы и отвечать цепью Маркова.",
-  "/babblesettings ai — отвечать через Workers AI, не обучая цепь Маркова.",
-  "/babblesettings off — выключить ответы и обучение.",
-  "/babblesettings reset — удалить данные цепи Маркова, не меняя режим.",
+  "/babblesettings ai — включить ответы через Workers AI.",
+  "/babblesettings off — приостановить ответы и сбор памяти.",
   "/babblesettings memory — посмотреть настройки памяти ИИ.",
   "/babblesettings vision — посмотреть настройки разбора фото и стикеров.",
   "/babblesettings filters — посмотреть фильтры для автоматических ответов.",
+  "/babblesettings rules — посмотреть, что Бабл запомнил по просьбе участников.",
 ].join("\n");
 
 const MEMORY_USAGE = [
-  "/babblesettings memory on — включить историю и заметки, не писать без обращения.",
+  "/babblesettings memory on — запоминать историю, профили и стиль группы; отвечать только на обращения.",
   "/babblesettings memory proactive — разрешить боту иногда отвечать и ставить реакции без команды.",
   "/babblesettings memory off — перестать собирать и использовать память.",
-  "/babblesettings memory clear — удалить историю, заметки и фильтры.",
+  "/babblesettings memory clear — удалить историю, заметки, профили, фильтры и выученный стиль.",
 ].join("\n");
 
 function visionStatus(env: Env, { mode, vision }: Pick<BabbleSettings, "mode" | "vision">): string {
   if (!vision) return "Просмотр фото и стикеров: выключен.";
   if (mode !== "ai") return "Просмотр фото и стикеров: на паузе (нужен режим ai).";
   if (!env.AI || !supportsBabbleVision(babbleAiModel(env.BABBLE_AI_MODEL))) return "Просмотр фото и стикеров: недоступен с текущими настройками Workers AI.";
-  return "Просмотр фото: включён только по команде /babble.\nПросмотр стикеров: по команде /babble и для реакций в режиме memory proactive.";
+  return "Просмотр фото и стикеров: включён (/babble, упоминания и ответы боту).\nРежим memory proactive также может ставить реакции на новые фото и стикеры без команды.";
 }
 
-function status(ctx: Context, env: Env, { mode, samples, memory, vision, pollMinutes }: BabbleSettings & { memory: MemoryMode; pollMinutes: number }): string {
+function status(ctx: Context, env: Env, { mode, memory, vision, pollMinutes, style, expiredStyle }: BabbleSettings & {
+  memory: MemoryMode; pollMinutes: number; style: readonly StylePreference[]; expiredStyle?: ExpiredPreferences;
+}): string {
   const lines = [`Режим болтовни в этом чате: ${mode}.`];
-  if (mode === "markov") {
-    lines.push(samples >= BABBLE_WARMUP
-      ? "Цепь Маркова готова и продолжает учиться."
-      : `Цепь Маркова ещё учится: ${samples}/${BABBLE_WARMUP} сообщений.`);
-  } else if (mode === "ai") {
+  if (mode === "ai") {
     const model = babbleAiModel(env.BABBLE_AI_MODEL);
     if (!model) lines.push("ИИ выключен в настройках Worker (BABBLE_AI_MODEL).");
     else if (!env.AI) lines.push("ИИ недоступен: у этого Worker нет привязки AI.");
@@ -53,6 +52,11 @@ function status(ctx: Context, env: Env, { mode, samples, memory, vision, pollMin
     if (memory !== "off") {
       const reader = babbleReaderModel(env.BABBLE_READER_MODEL);
       lines.push(reader ? `Читатель чата: ${reader}.\nИнтервал читателя: ${pollMinutes} мин. (при новых сообщениях).` : "Читатель чата выключен в настройках Worker.");
+      if (mode === "ai") {
+        lines.push(`Выученный стиль: ${babbleStyleText(style) || "пока нет общих предпочтений."}`);
+        if (expiredStyle) lines.push(`Истёкшие предпочтения группы: ${expiredStyle.count}. Текст не хранится.`);
+        lines.push("Бабл запоминает короткие сведения, которые участники сообщают о себе. /babble profile off — удалить свой профиль и отключить его сбор.");
+      }
     }
   }
   return lines.join("\n");
@@ -82,7 +86,7 @@ const utcTime = (ms: number) => `${new Date(ms).toISOString().slice(0, 19).repla
 
 export const babbleSettingsCommand: Command = {
   name: "babblesettings",
-  description: "Болтовня: status / markov / ai / off / reset",
+  description: "Болтовня: status / ai / off / memory / vision / filters / rules",
   adminOnly: true,
 
   handler: async (ctx, env) => {
@@ -92,7 +96,18 @@ export const babbleSettingsCommand: Command = {
     const command = rawCommand.toLowerCase();
     const option = rawOption?.toLowerCase();
     const activity = env.CHAT_ACTIVITY.getByName(String(chat.id));
-    if (command === "filters") {
+    if (command === "rules") {
+      const action = option === "on" || option === "off" || option === "clear" ? option : undefined;
+      const { enabled, entries, expiredPreferences } = await activity.babbleRememberSettings(action, ctx.msg?.message_id);
+      await ctx.reply([
+        `Память по просьбе: ${enabled ? "включена" : "выключена"}.`,
+        ...entries.map(({ key, kind, text }) => `• ${key} (${kind === "style" ? "стиль на 24 ч." : "факт"}): ${text}`),
+        entries.length ? "" : "Нет сохранённых записей.",
+        expiredPreferences ? `Истёкшие пожелания к стилю: ${expiredPreferences.count}. Последнее: ${utcTime(expiredPreferences.last_expired_at)}. Текст не хранится.` : "",
+        "Пример: Бабл, запомни: заканчивай каждый ответ словом «увы».",
+        "/babblesettings rules on|off|clear",
+      ].filter(Boolean).join("\n"));
+    } else if (command === "filters") {
       const text = args.join(" ");
       const [keyword, ...context] = text.split("|");
       const action: FilterAction | undefined = option === "add"
@@ -107,9 +122,9 @@ export const babbleSettingsCommand: Command = {
       else if (!env.AI || !babbleAiModel(env.BABBLE_AI_MODEL)) lines.push("Фильтры на паузе: чат-модель недоступна.");
       else lines.push("Фильтры активны.");
       if (option === "test") {
-        const match = text && filters.find(({ keyword }) => matchesKeyword(text, keyword));
+        const match = text && findMatchingFilter(filters, text);
         lines.push(!text ? "Укажите текст для проверки." : match ? `Совпадение: «${match.keyword}». ИИ не вызывался.`
-          : "Нет совпадения. Фильтры ищут целые слова и фразы.");
+          : "Нет совпадения. Фильтры ищут подстроки без учёта регистра.");
       }
       lines.push(`Осталось сегодня (UTC): проверок ${checksLeft}, ответов ${postsLeft}.`);
       if (nextPostAt && postsLeft && checksLeft) lines.push(`Пауза после ответа до ${utcTime(nextPostAt)}.`);
@@ -124,18 +139,17 @@ export const babbleSettingsCommand: Command = {
     } else if (command === "vision") {
       const enabled = option === "on" ? true : option === "off" ? false : undefined;
       const current = await activity.babbleVisionSettings(enabled);
-      await ctx.reply(`${visionStatus(env, current)}\n/babblesettings vision on|off\nДобавьте /babble в подпись к фото или задайте вопрос ответом на фото или стикер.\nОтветьте /babble react на сообщение, чтобы бот поставил реакцию вместо текста.`);
+      await ctx.reply(`${visionStatus(env, current)}\n/babblesettings vision on|off\nОтправьте фото, файл JPEG/PNG/WebP или стикер в ответ боту. Можно упомянуть бота в подписи или задать вопрос о вложении через /babble.\nОтветьте /babble react на сообщение, чтобы бот поставил реакцию вместо текста.`);
     } else if (command === "memory") {
       const action = option === "on" || option === "proactive" || option === "off" || option === "clear" ? option : undefined;
       const settings = await activity.babbleMemorySettings(chat.id, action);
       const current = status(ctx, env, settings);
       if ((action === "on" || action === "proactive") && settings.mode !== "ai") {
         await ctx.reply("Сначала выберите /babblesettings ai.");
-      } else if (action === "clear") await ctx.reply(`История, заметки и фильтры удалены.\n${current}`);
+      } else if (action === "clear") await ctx.reply(`История, заметки, профили, фильтры и выученный стиль удалены.\n${current}`);
       else await ctx.reply(`${current}\n\n${MEMORY_USAGE}`);
-    } else if (command === "markov" || command === "ai" || command === "off" || command === "reset") {
-      const current = status(ctx, env, await activity.babbleSettings(command));
-      await ctx.reply(command === "reset" ? `Данные цепи Маркова удалены.\n${current}` : current);
+    } else if (command === "ai" || command === "off") {
+      await ctx.reply(status(ctx, env, await activity.babbleSettings(command)));
     } else {
       const current = status(ctx, env, await activity.babbleSettings());
       await ctx.reply(`${current}\n\n${USAGE}`);

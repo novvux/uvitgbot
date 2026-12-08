@@ -13,13 +13,13 @@
     "test:commands": "node scripts/isolation-test.mjs",
     "test:e2e": "node scripts/e2e-test.mjs",
     "test:activity": "node scripts/activity-test.mjs",
-    "test:babble": "node scripts/babble-test.mjs",
     "test:babble-ai": "node scripts/babble-ai-test.mjs",
     "test:babble-memory": "node scripts/babble-memory-test.mjs",
     "test:daily-photo": "node scripts/daily-photo-test.mjs"
   },
   "dependencies": {
     "grammy": "^1.46.0",
+    "image-size": "^2.3.0",
     "saxes": "^6.0.0",
     "undici": "^8.12.4"
   },

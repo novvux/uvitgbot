@@ -2,9 +2,10 @@ import { Api, GrammyError } from "grammy";
 import type { Message, ReactionTypeEmoji } from "grammy/types";
 import type { BotContext } from "../commands/types";
 import type { Env } from "../types";
-import { babbleAiFailure, babbleAiModel, babbleAiText, generateBabbleReaction, supportsBabbleVision } from "./ai";
+import { AI_TIMEOUT_MS, babbleAiFailure, babbleAiModel, babbleAiText, generateBabbleReaction, supportsBabbleVision } from "./ai";
 import { safeParent } from "./thread";
-import { BabbleVisionError, babbleMedia, loadBabbleImage, viewableUserMessage } from "./vision";
+import { BabbleVisionError, babbleMedia, canSeeIncomingMedia, prepareBabbleVisual, viewableUserMessage } from "./vision";
+import type { MediaReactionClaim } from "./vision";
 
 export type ReactionEmoji = ReactionTypeEmoji["emoji"];
 const DEFAULT_REACTIONS: readonly ReactionEmoji[] = ["👍", "❤", "🔥", "👏", "🎉", "🤣", "🤔", "😢", "😱", "🙏", "👀", "🤝"];
@@ -33,7 +34,7 @@ export async function setBabbleReaction(api: Api, chatId: number, messageId: num
   }
 }
 
-async function reactToMessage(env: Env, target: Message, enabled: () => Promise<boolean>): Promise<void> {
+async function reactToMessage(env: Env, target: Message, enabled: () => Promise<boolean>, claim?: MediaReactionClaim): Promise<void> {
   const ai = env.AI;
   const model = babbleAiModel(env.BABBLE_AI_MODEL);
   const media = babbleMedia(target);
@@ -44,9 +45,10 @@ async function reactToMessage(env: Env, target: Message, enabled: () => Promise<
     const api = new Api(env.BOT_TOKEN, { apiRoot: env.TELEGRAM_API_ROOT, timeoutSeconds: 5 });
     const allowed = await availableReactions(api, target.chat.id);
     if (!allowed.length || !await enabled()) return;
-    const image = media && { url: await loadBabbleImage(api, env, media), kind: media.kind };
-    if (image && !await enabled()) return;
-    const emoji = matchReactionEmoji(await generateBabbleReaction(ai, model, text, allowed, image), allowed);
+    const deadline = Date.now() + AI_TIMEOUT_MS;
+    const visual = media && await prepareBabbleVisual(api, env, target.chat.id, target.chat.type === "private", media, deadline, claim);
+    if (media && (!visual || !await enabled())) return;
+    const emoji = matchReactionEmoji(await generateBabbleReaction(ai, model, text, allowed, visual, deadline), allowed);
     if (emoji && await enabled()) await setBabbleReaction(api, target.chat.id, target.message_id, emoji);
   } catch (error) {
     console.warn("Babble reaction inference unavailable", error instanceof BabbleVisionError
@@ -70,13 +72,13 @@ export async function replyBabbleReaction(ctx: BotContext, env: Env): Promise<vo
   }));
 }
 
-export async function queueStickerReaction(message: Message, env: Env, execution: ExecutionContext): Promise<void> {
-  if (!message.sticker || message.forward_origin || !viewableUserMessage(message) ||
-      !env.AI || !supportsBabbleVision(babbleAiModel(env.BABBLE_AI_MODEL))) return;
+export async function queueMediaReaction(message: Message, env: Env, execution: ExecutionContext): Promise<void> {
+  // Image files are processed when sent to the bot, not as unsolicited group media.
+  if (!canSeeIncomingMedia(message, env) || babbleMedia(message)?.kind === "document") return;
   const activity = env.CHAT_ACTIVITY.getByName(String(message.chat.id));
   const sentAt = message.date * 1000;
-  // Reserve before acknowledging the update, so later opt-ins cannot pick up older stickers.
-  const revision = await activity.claimBabbleStickerReaction(message.message_id, sentAt);
+  // Reserve before acknowledging the update, so later opt-ins cannot pick up older media.
+  const revision = await activity.claimBabbleMediaReaction(message.message_id, sentAt);
   if (revision === undefined) return;
-  execution.waitUntil(reactToMessage(env, message, () => activity.babbleStickerReactionCurrent(revision, sentAt)));
+  execution.waitUntil(reactToMessage(env, message, () => activity.babbleMediaReactionCurrent(revision, sentAt), { revision, sentAt }));
 }
