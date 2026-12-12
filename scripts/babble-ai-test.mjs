@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { unstable_dev } from "wrangler";
-import { BABBLE_AI_TEXT_LIMIT, DEFAULT_BABBLE_AI_MODEL } from "../src/babble/ai.ts";
+import { BABBLE_AI_TEXT_LIMIT, DEFAULT_BABBLE_AI_MODEL, DEFAULT_BABBLE_VISION_MODEL } from "../src/babble/ai.ts";
 import { PREFERENCE_TTL_MS } from "../src/babble/preferences.ts";
 import { rememberIntent } from "../src/babble/rules.ts";
 import { githubFileUrl, WEB_READ_BOT_LIMIT, WEB_READ_CHAT_LIMIT, WEB_READ_EXCERPT_BYTES } from "../src/babble/web.ts";
@@ -260,8 +260,10 @@ async function aiReply(update, prompt, target = update.message.message_id, expec
     assert.equal(sent.length, count, "webhook returned before inference finished");
     releaseFirst();
   }
-  assert.equal(calls[index].model, DEFAULT_BABBLE_AI_MODEL);
   const { input, prompt: actual } = calls[index];
+  const expectedModel = actual.attachment_kind || actual.image_kind || actual.sticker_description || actual.video_description || actual.task === "describe_sticker"
+    ? DEFAULT_BABBLE_VISION_MODEL : DEFAULT_BABBLE_AI_MODEL;
+  assert.equal(calls[index].model, expectedModel);
   assert.equal(actual.request, prompt.request);
   if (prompt.quoted_message) {
     const original = update.message.reply_to_message;
@@ -280,12 +282,20 @@ async function aiReply(update, prompt, target = update.message.message_id, expec
       assert.notEqual(actual.reply_to.speaker, "assistant");
     }
   } else assert.equal(actual.reply_to, undefined);
-  if (DEFAULT_BABBLE_AI_MODEL === "@cf/google/gemma-4-26b-a4b-it") {
-    assert.equal(calls[index].input.max_completion_tokens, 384);
-    assert.deepEqual(calls[index].input.chat_template_kwargs, { enable_thinking: false });
-    assert.equal(calls[index].input.reasoning_effort, undefined);
-    assert.doesNotMatch(calls[index].input.messages[0].content, /\/no_think/u);
-  } else assert.equal(calls[index].input.max_tokens, 256);
+  if (expectedModel === DEFAULT_BABBLE_VISION_MODEL) {
+    assert.equal(input.max_completion_tokens, 384);
+    assert.deepEqual(input.chat_template_kwargs, { enable_thinking: false });
+    assert.equal(input.reasoning_effort, undefined);
+    assert.doesNotMatch(input.messages[0].content, /\/no_think/u);
+  } else if (DEFAULT_BABBLE_AI_MODEL === "@cf/openai/gpt-oss-20b") {
+    assert.equal(input.max_tokens, 512);
+    assert.equal(input.max_completion_tokens, undefined);
+    assert.equal(input.chat_template_kwargs, undefined);
+    if (input.tools) {
+      assert.equal(input.tool_choice, undefined, "gpt-oss binding does not document tool_choice");
+      assert.equal(input.parallel_tool_calls, undefined);
+    }
+  }
   await waitFor(() => sent.length > count);
   const reply = sent[count];
   assert.equal(reply.chat_id, update.message.chat.id);
@@ -463,7 +473,9 @@ try {
   assert.equal(files.length, 0, "ordinary group photos need to address the bot or use proactive memory");
   const beforeVision = calls.length;
   assert.match(await aiStatus({ chat: visionChat }), /Просмотр фото и стикеров: включён/u, "vision is enabled without an opt-in command");
-  assert.match((await send(visionCommand(), { "x-test-ai-setup": "text-only" })).text, /Просмотр фото недоступен/u);
+  const noVisionStatus = await aiStatus({ chat: visionChat }, "vision-off");
+  assert.match(noVisionStatus, /Модель зрения: выключена/u);
+  assert.match(noVisionStatus, /Просмотр фото и стикеров: недоступен/u);
   for (const denied of [
     { ...picture.message, has_protected_content: true },
     { ...picture.message, chat: group },
@@ -565,7 +577,6 @@ try {
   assert.deepEqual(calls.at(-1).image, imagePart("png", png), "a plain DM photo needs no command");
   const beforeAutomaticPhotos = calls.length;
   assert.equal(await send({ ...dmPicture, update_id: nextMessage++ }), undefined);
-  assert.equal(await send(update(undefined, { chat: privateChat, photo: previews }), { "x-test-ai-setup": "text-only" }), undefined);
   assert.equal(await send(update(undefined, { chat: privateChat, photo: previews, caption: "/other@another_bot",
     caption_entities: [{ type: "bot_command", offset: 0, length: 18 }] })), undefined);
 
@@ -853,7 +864,7 @@ try {
     assert.equal(Buffer.from(clef.input.videos[0].base64, "base64").subarray(4, 8).toString(), "ftyp");
     assert.ok(clef.input.questions.action);
     assert.match(clef.input.state, /describe_video/u);
-    assert.equal(completion.model, DEFAULT_BABBLE_AI_MODEL);
+    assert.equal(completion.model, DEFAULT_BABBLE_VISION_MODEL);
     assert.equal(completion.prompt.request, "Опиши видео");
     assert.equal(completion.prompt.video_description, expected);
     assert.equal(completion.prompt.attachment_source, source);
@@ -924,20 +935,19 @@ try {
     "Видео 0:05, 480×480. Сцена: в помещении. Действие: разговор. Тон: смешное. Люди: да. Животные: нет. Речь: да. Музыка: нет. Текст на экране: нет.");
   assert.deepEqual(files.slice(-2), ["video-note", "thumb-note"]);
 
-  const textVideoChat = { ...group, id: group.id - 27 };
-  const textVideoFields = { chat: textVideoChat, ...videoTopic };
-  await send(command("/babblesettings ai", { ...textVideoFields, from: admin }));
-  await send(command("/babblesettings memory on", { ...textVideoFields, from: admin }));
-  const textVideo = update(undefined, { ...textVideoFields, video: makeVideo("video-text-only"), caption: "Видео" });
-  const textVideoStart = { calls: calls.length, files: files.length, sent: sent.length };
-  assert.equal(await send(videoCommand(textVideo.message, textVideoFields), { "x-test-ai-setup": "text-only" }), undefined);
-  await waitFor(() => calls.length >= textVideoStart.calls + 2 && sent.length > textVideoStart.sent);
-  assert.equal(calls[textVideoStart.calls].model, "@cf/cloudflare/clef-omni");
-  assert.equal(calls[textVideoStart.calls + 1].model, "@cf/meta/llama-3.2-3b-instruct");
-  assert.equal(calls[textVideoStart.calls + 1].image, undefined, "a text-only model must not receive a thumbnail image");
-  assert.equal(calls[textVideoStart.calls + 1].prompt.video_description, expectedVideoFacts);
-  assert.deepEqual(files.slice(textVideoStart.files), ["video-text-only"], "skip the thumbnail download for a text-only model");
-  assert.equal(sent[textVideoStart.sent].text, videoReply);
+  const textOnlyChat = { ...group, id: group.id - 27 };
+  const textOnlyFields = { chat: textOnlyChat, ...videoTopic };
+  await send(command("/babblesettings ai", { ...textOnlyFields, from: admin }));
+  await send(command("/babblesettings memory on", { ...textOnlyFields, from: admin }));
+  const textOnlyRequest = command("/babble Привет", textOnlyFields);
+  const textOnlyStart = { calls: calls.length, files: files.length, sent: sent.length };
+  assert.equal(await send(textOnlyRequest, { "x-test-ai-setup": "text-only" }), undefined);
+  await waitFor(() => calls.length > textOnlyStart.calls && sent.length > textOnlyStart.sent);
+  assert.equal(calls.at(-1).model, "@cf/meta/llama-3.2-3b-instruct");
+  assert.equal(calls.at(-1).image, undefined);
+  assert.equal(calls.at(-1).prompt.image_kind, undefined);
+  assert.equal(files.length, textOnlyStart.files, "a text-only chat model does not touch media");
+  assert.equal(sent[textOnlyStart.sent].text, "Это ответ ИИ.");
 
   const webChat = { ...group, id: group.id - 21 };
   const webFields = { chat: webChat, ...topic };
@@ -1193,6 +1203,28 @@ try {
       memoryInference = undefined;
     }
   };
+  memoryInference = ({ prompt }) => {
+    assert.ok(prompt.tag_targets?.length, "the embedded mention JSON case needs a tag target");
+    return completion('{"text":"👋 Алексей, привет.","mentions":[],"label":"Бабл"}');
+  };
+  try {
+    const before = sent.length;
+    assert.equal(await send(update("Бабл, позови @shared_handle.", tagFields)), undefined);
+    await waitFor(() => sent.length > before);
+    assert.equal(sent[before].text, "👋 Алексей, привет.", "tool-argument JSON must not be sent as the reply");
+    assert.doesNotMatch(sent[before].text, /mentions|label/u);
+  } finally {
+    memoryInference = undefined;
+  }
+  memoryInference = () => completion('{"text":"Обычный ответ.","mentions":[],"label":"Бабл"}');
+  try {
+    const before = sent.length;
+    assert.equal(await send(update("Бабл, привет", tagFields)), undefined);
+    await waitFor(() => sent.length > before);
+    assert.equal(sent[before].text, "Обычный ответ.", "leaked mention JSON is extracted without a tag target too");
+  } finally {
+    memoryInference = undefined;
+  }
   const tagQuote = { quoted_message: oldMessage.message.text, quoted_author: alex.first_name };
   const hello = "  👋 Алексей, есть минутка?\n*Это текст модели.*  ";
   const quotedTag = await askTag("Бабл, позови автора цитаты.", hello, [{ user_id: alex.id, label: alex.first_name }], {

@@ -9,6 +9,7 @@ import type { AiReply } from "./mentions";
 import { assistantTurn, memoryInput, quotedTurn, replyAnchor, safeParent, speakerOf, topicOf } from "./thread";
 import type { MemoryInput } from "./thread";
 import { replyBabbleReaction } from "./reactions";
+import { babbleVisionModel, supportsBabbleVision } from "./models.ts";
 import { rememberIntent } from "./rules";
 import { BabbleVisionError, babbleMedia, canUseBabbleMedia, prepareBabbleVisual, viewableUserMessage } from "./vision";
 import { githubFileUrl, readGitHubFile, WEB_READ_CHAT_LIMIT, WebReadError } from "./web";
@@ -141,11 +142,13 @@ export async function replyBabble(ctx: BotContext, env: Env, args?: string, filt
     media = undefined;
   }
   const ai = env.AI;
-  const model = babbleAiModel(env.BABBLE_AI_MODEL);
-  if (!ai || !model) {
+  const chatModel = babbleAiModel(env.BABBLE_AI_MODEL);
+  if (!ai || !chatModel) {
     if (manual) await ctx.reply(AI_UNAVAILABLE, { reply_parameters });
     return;
   }
+  const visionModel = babbleVisionModel(env);
+  const mediaModel = visionModel && supportsBabbleVision(visionModel) ? visionModel : undefined;
 
   const visionEnabled = async () => {
     if (privateChat) return true;
@@ -171,6 +174,10 @@ export async function replyBabble(ctx: BotContext, env: Env, args?: string, filt
     media = undefined;
   }
   if (!manual && !media && !text.trim() && (mediaMessage || babbleMedia(msg))) return;
+
+  // Text turns use the fast chat model; media turns stay on the vision model.
+  const model = media ? (media.kind === "video" ? mediaModel ?? chatModel : mediaModel) : chatModel;
+  if (!model) return;
 
   // Live matching uses the full eligible message, so keep the matched phrase in the prompt too.
   const request = filter ? text.trim() : babbleAiText(text);

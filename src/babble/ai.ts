@@ -1,4 +1,5 @@
 import { BABBLE_NAME } from "./address.ts";
+import { DEFAULT_BABBLE_VISION_MODEL, modelTokenOptions, toolSelectionOptions } from "./models.ts";
 import type { BabbleAddressContext } from "./address";
 import { FILTER_TOOLS, parseFilterAction } from "./filters.ts";
 import type { FilterMatch, FilterResult, KeywordAction } from "./filters";
@@ -16,7 +17,7 @@ import type { HistoryMessage, MemberIdentity, Speaker } from "./thread";
 import type { BabbleVisual } from "./vision";
 import type { WebSource } from "./web";
 
-export const DEFAULT_BABBLE_AI_MODEL = "@cf/google/gemma-4-26b-a4b-it";
+export { DEFAULT_BABBLE_AI_MODEL, DEFAULT_BABBLE_VISION_MODEL, babbleAiModel, babbleVisionModel, supportsBabbleVision } from "./models.ts";
 export const BABBLE_AI_TEXT_LIMIT = 800;
 
 export const AI_TIMEOUT_MS = 20_000;
@@ -74,13 +75,6 @@ export class BabbleAiError extends Error {
   }
 }
 
-export function babbleAiModel(override?: string): string | undefined {
-  const model = override?.trim() ?? DEFAULT_BABBLE_AI_MODEL;
-  return model && model.toLowerCase() !== "off" ? model : undefined;
-}
-
-export const supportsBabbleVision = (model?: string): boolean => model === DEFAULT_BABBLE_AI_MODEL;
-
 export function babbleAiFailure(error: unknown): Pick<BabbleAiError, "reason" | "code"> {
   if (error instanceof BabbleAiError) return { reason: error.reason, code: error.code };
   // Log only the numeric Workers AI error code, never the raw error (which may include input).
@@ -109,16 +103,21 @@ export async function runBabbleCompletion(
   const output: unknown = await Promise.race([inference, timeout]).finally(() => clearTimeout(timer));
   // Normalize the modern and legacy Workers AI completion shapes.
   type RawTool = { id?: unknown; function?: { name?: unknown; arguments?: unknown }; name?: unknown; arguments?: unknown };
+  type RawFunctionCall = { name?: unknown; arguments?: unknown };
   const result = output as {
-    response?: unknown; tool_calls?: RawTool[];
-    choices?: { message?: { content?: unknown; tool_calls?: RawTool[] }; finish_reason?: unknown }[];
+    response?: unknown; tool_calls?: RawTool[]; function_call?: RawFunctionCall;
+    choices?: {
+      message?: { content?: unknown; tool_calls?: RawTool[]; function_call?: RawFunctionCall };
+      finish_reason?: unknown;
+    }[];
   } | null;
   const choice = result?.choices?.[0];
   const rawText = choice?.message?.content ?? result?.response;
   // Legacy models can put a reasoning block in content; don't rewrite the visible answer.
   const content = typeof rawText === "string" ? rawText.replace(/^\s*<think>[\s\S]*?(?:<\/think>|$)/iu, "") : undefined;
   const calls = choice?.message?.tool_calls ?? result?.tool_calls;
-  const call = Array.isArray(calls) ? calls[0] : undefined;
+  const legacyCall = choice?.message?.function_call ?? result?.function_call;
+  const call = Array.isArray(calls) ? calls[0] : legacyCall ? { function: legacyCall } : undefined;
   const name = call?.function?.name ?? call?.name;
   const args = call?.function?.arguments ?? call?.arguments;
   const tool: ToolCall | undefined = call && (name === "chat_history" || name === "filter_add" || name === "filter_remove" ||
@@ -130,10 +129,8 @@ export async function runBabbleCompletion(
   return { content, finishReason: choice?.finish_reason, tool };
 }
 
-function replyTokenOptions(model: string) {
-  return model === DEFAULT_BABBLE_AI_MODEL
-    ? { max_completion_tokens: 384, chat_template_kwargs: { enable_thinking: false } }
-    : { max_tokens: 256 };
+function completionOptions(model: string, maxTokens?: number) {
+  return modelTokenOptions(model, maxTokens);
 }
 
 function withImage(text: string, url?: string) {
@@ -152,7 +149,7 @@ export async function describeBabbleSticker(ai: Ai, model: string, url: string, 
       { role: "user", content: withImage(JSON.stringify({ task: "describe_sticker" }), url) },
     ],
     temperature: 0.2,
-    ...replyTokenOptions(model), max_completion_tokens: 96,
+    ...completionOptions(model, 96),
   }, deadline);
   if (result.finishReason === "length") throw new BabbleAiError("token_limit");
   if (!result.content) throw new BabbleAiError("empty_output");
@@ -175,9 +172,7 @@ export async function generateBabbleReaction(
       { role: "user", content: withImage(prompt, visualUrl(visual)) },
     ],
     temperature: 0.3,
-    ...(model === DEFAULT_BABBLE_AI_MODEL
-      ? { ...replyTokenOptions(model), max_completion_tokens: 48 }
-      : { max_tokens: 64 }),
+    ...completionOptions(model, model === DEFAULT_BABBLE_VISION_MODEL ? 48 : 256),
   }, deadline);
   return result.content;
 }
@@ -185,7 +180,27 @@ export async function generateBabbleReaction(
 function visibleReply({ content, finishReason }: Awaited<ReturnType<typeof runBabbleCompletion>>): string {
   if (!content?.trim()) throw new BabbleAiError(finishReason === "length" ? "token_limit" : "empty_output");
   if (content.length > 4096) throw new BabbleAiError("token_limit"); // Telegram message limit; don't truncate the answer.
+  // A model may print tool arguments instead of making a tool call; never leak the protocol JSON.
+  const trimmed = content.trim().replace(/^```(?:json)?\s*|\s*```$/giu, "");
+  if (/^\{\s*"text"\s*:/u.test(trimmed) && /"(?:mentions|label)"\s*:/u.test(trimmed)) {
+    throw new BabbleAiError("invalid_output");
+  }
   return content;
+}
+
+/** Some models print mention-tool arguments as content instead of returning a tool call. */
+function embeddedMentionReply(raw: string | undefined, targets: ReadonlyMap<number, MemberIdentity>): AiReply | undefined {
+  const text = raw?.trim().replace(/^```(?:json)?\s*|\s*```$/giu, "");
+  if (!text?.startsWith("{")) return;
+  try {
+    const value: unknown = JSON.parse(text);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const record = value as Record<string, unknown>;
+    if (typeof record.text !== "string" || (!("mentions" in record) && !("label" in record))) return;
+    return parseMentionReply(text, targets);
+  } catch {
+    return;
+  }
 }
 
 function rememberedInstruction(entries?: readonly RememberedEntry[], expired?: ExpiredPreferences): string {
@@ -208,7 +223,7 @@ export async function generateWebBabble(
         remembered: context?.remembered.length ? context.remembered : undefined, expired_preferences: context?.expiredPreferences }) },
     ],
     temperature: 0.3,
-    ...replyTokenOptions(model),
+    ...completionOptions(model),
   });
   return visibleReply(result);
 }
@@ -291,8 +306,8 @@ export async function generateAiBabble(
     : "";
   const chainInstruction = ` Сообщения с ролью assistant — твои прежние ответы, не слова пользователя. Различай участников по Telegram author_id, а не по имени или username: они могут меняться или совпадать. ${filter ? "message" : "request"} — только реплика current_speaker. reply_to указывает автора и ID сообщения, на которое отвечают. Продолжай эту ветку, не подменяй её соседними сообщениями или результатами поиска.${filter ? "" : " Без reply_to предыдущие реплики могут быть фоном той же темы."}`;
   const mentionInstruction = canTag && (targets.size || canLookUp)
-    ? " Только если нужно позвать конкретного участника, используй reply_with_mentions для финального ответа. Бери user_id из tag_targets или author_id из chat_history, не угадывай человека по старому @ в тексте. Передай окончательный текст в text и точную подпись тега (текущее имя или @username, один раз в text) в label. При неоднозначности уточни, кого имеют в виду. В обычном ответе не пиши @ и никогда не выводи ID участников."
-    : " Не отмечай участников через @ и не выводи их ID.";
+    ? " Только если нужно позвать конкретного участника, используй reply_with_mentions для финального ответа. Бери user_id из tag_targets или author_id из chat_history, не угадывай человека по старому @ в тексте. Передай окончательный текст в text и точную подпись тега (текущее имя или @username, один раз в text) в label. При неоднозначности уточни, кого имеют в виду. Если никого не нужно отмечать, отвечай обычным текстом и не вызывай инструмент. Не выводи JSON инструмента, ID или служебные поля в тексте ответа. В обычном ответе не пиши @."
+    : " Не отмечай участников через @ и не выводи их ID или JSON инструмента.";
   const addressInstruction = address
     ? address.kind === "follow_up"
       ? " addressee.reason=follow_up — вероятное продолжение твоего недавнего ответа тому же участнику. Отвечай current_speaker. В текущем request «ты» и «твой» обычно относятся к тебе, Баблу; в цитатах местоимения относятся к участникам той реплики. Не считай человека из предыдущей темы адресатом нового вопроса. Если по тексту видно, что реплика адресована кому-то другому или продолжение неуместно, верни ровно SKIP."
@@ -363,6 +378,7 @@ export async function generateAiBabble(
     speaker_profile: profile,
     expired_reply_preference: member?.expiredReplyPreference,
     attachment_source: visual?.source,
+    attachment_kind: visual?.kind,
     sticker_description: visual?.kind === "sticker" ? visual.description : undefined,
     video_description: visual?.kind === "video" ? visual.description : undefined,
     filters: !filter && canChangeFilter ? context?.filters?.map(({ keyword, source }) => ({ keyword, source })) : undefined,
@@ -377,8 +393,8 @@ export async function generateAiBabble(
     const result = await runBabbleCompletion(ai, model, {
       messages,
       temperature: answer ? 0.4 : 0.85,
-      ...replyTokenOptions(model),
-      ...(tools.length ? { tools, tool_choice: "auto", parallel_tool_calls: false } : {}),
+      ...completionOptions(model),
+      ...(tools.length ? { tools, ...toolSelectionOptions(model) } : {}),
     }, deadline);
     const tool = result.tool;
     if (canMention && tool?.function.name === "reply_with_mentions") {
@@ -416,6 +432,8 @@ export async function generateAiBabble(
         continue;
       }
     }
+    const embedded = embeddedMentionReply(result.content, targets);
+    if (embedded) return { ...embedded, text: visibleReply({ ...result, content: embedded.text }) };
     return { text: visibleReply(result) };
   }
   throw new BabbleAiError("empty_output");

@@ -3,6 +3,7 @@ import type { Message, ReactionTypeEmoji } from "grammy/types";
 import type { BotContext } from "../commands/types";
 import type { Env } from "../types";
 import { AI_TIMEOUT_MS, babbleAiFailure, babbleAiModel, babbleAiText, generateBabbleReaction } from "./ai";
+import { babbleVisionModel, supportsBabbleVision } from "./models.ts";
 import { safeParent } from "./thread";
 import { BabbleVisionError, babbleMedia, canSeeIncomingMedia, canUseBabbleMedia, prepareBabbleVisual, viewableUserMessage } from "./vision";
 import type { MediaReactionClaim } from "./vision";
@@ -36,10 +37,14 @@ export async function setBabbleReaction(api: Api, chatId: number, messageId: num
 
 async function reactToMessage(env: Env, target: Message, enabled: () => Promise<boolean>, claim?: MediaReactionClaim): Promise<void> {
   const ai = env.AI;
-  const model = babbleAiModel(env.BABBLE_AI_MODEL);
+  const chatModel = babbleAiModel(env.BABBLE_AI_MODEL);
   const media = babbleMedia(target);
   const text = babbleAiText(target.text ?? target.caption);
-  if (!ai || !model || (media ? !canUseBabbleMedia(media, env) : !text)) return;
+  if (!ai || !chatModel || (media ? !canUseBabbleMedia(media, env) : !text)) return;
+  const visionModel = babbleVisionModel(env);
+  const mediaModel = visionModel && supportsBabbleVision(visionModel) ? visionModel : undefined;
+  const model = media ? (media.kind === "video" ? mediaModel ?? chatModel : mediaModel) : chatModel;
+  if (!model) return;
   try {
     if (!await enabled()) return;
     const api = new Api(env.BOT_TOKEN, { apiRoot: env.TELEGRAM_API_ROOT, timeoutSeconds: 5 });

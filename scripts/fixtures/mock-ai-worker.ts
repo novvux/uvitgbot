@@ -1,5 +1,6 @@
 import worker, { ChatActivity as AppChatActivity } from "../../src/index";
 import { ChatMemory, HISTORY_TTL_MS, MAX_NOTES } from "../../src/babble/memory";
+import { DEFAULT_BABBLE_AI_MODEL, DEFAULT_BABBLE_VISION_MODEL } from "../../src/babble/models.ts";
 import type { Env } from "../../src/types";
 
 export { DailyPhoto } from "../../src/index";
@@ -31,7 +32,7 @@ function mockAi(env: Env): Ai {
 
 export class ChatActivity extends AppChatActivity {
   constructor(ctx: DurableObjectState, env: Env) {
-    super(ctx, { ...env, AI: mockAi(env), BABBLE_VIDEO_MODEL: "on" });
+    super(ctx, { ...env, AI: mockAi(env), BABBLE_AI_MODEL: DEFAULT_BABBLE_AI_MODEL, BABBLE_VISION_MODEL: DEFAULT_BABBLE_VISION_MODEL, BABBLE_VIDEO_MODEL: "on" });
   }
 
   testAlarmTime(): Promise<number | null> {
@@ -185,7 +186,8 @@ export default {
     return worker.fetch(request, {
       ...env,
       AI: setup === "missing" ? undefined : mockAi(env),
-      BABBLE_AI_MODEL: setup === "disabled" ? "off" : setup === "text-only" ? "@cf/meta/llama-3.2-3b-instruct" : env.BABBLE_AI_MODEL,
+      BABBLE_AI_MODEL: setup === "disabled" ? "off" : setup === "text-only" ? "@cf/meta/llama-3.2-3b-instruct" : DEFAULT_BABBLE_AI_MODEL,
+      BABBLE_VISION_MODEL: setup === "vision-off" ? "off" : DEFAULT_BABBLE_VISION_MODEL,
       BABBLE_VIDEO_MODEL: setup === "video-off" ? "off" : "on",
     }, execution);
   },

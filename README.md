@@ -82,26 +82,40 @@ files, stickers, and videos.
 
 #### Workers AI
 
-Without chat memory, the only conversation text sent to Gemma is the current
-request and the replied-to text or caption, up to 800 characters each. Gemma
-also gets the relevant Telegram names and IDs. Protected text and protected
+Without chat memory, the only conversation text sent to the chat model is the
+current request and the replied-to text or caption, up to 800 characters each.
+The model also gets the relevant Telegram names and IDs. Protected text and protected
 photos are never sent to AI. Tell participants before enabling `ai` in a group.
 The bot has no cooldown or daily cap on ordinary solicited replies; [Cloudflare's Workers
 AI Free quota](https://developers.cloudflare.com/workers-ai/platform/pricing/)
 still applies. There is no fallback engine if inference fails.
 
-The default is `@cf/google/gemma-4-26b-a4b-it` through the `AI` binding. Override
-it with `BABBLE_AI_MODEL` in the top-level `vars` in `wrangler.jsonc`, or set it
-to `off` to disable hosted inference without changing group settings. `npm run
-dev` uses the offline environment; `npm run test:babble-ai` uses mocks. If AI
-isn't responding, check `/babblesettings status` and `npx wrangler tail --env=""`.
-Inference failure logs include the model and error category, not the prompt or
-reply.
+The default chat model is `@cf/openai/gpt-oss-20b` through the `AI` binding:
+128k context, function calling, no vision. Override it with `BABBLE_AI_MODEL` in
+the top-level `vars` in `wrangler.jsonc`, or set it to `off` to disable hosted
+inference without changing group settings. `npm run dev` uses the offline
+environment; `npm run test:babble-ai` uses mocks. If AI isn't responding, check
+`/babblesettings status` and `npx wrangler tail --env=""`. Inference failure
+logs include the model and error category, not the prompt or reply.
 
-Video uses `@cf/cloudflare/clef-omni` independently of `BABBLE_AI_MODEL`. Set
-`BABBLE_VIDEO_MODEL=off` in the same `vars` to disable video analysis without
-disabling chat; any other value leaves the Clef-Omni default. Clef-Omni is a
-Cloudflare-hosted, zero-data-retention model.
+Media turns use a separate vision model, `@cf/google/gemma-4-26b-a4b-it` by
+default (256k context, function calling, vision). Override it with
+`BABBLE_VISION_MODEL`, or set it to `off` to disable photo/sticker analysis
+while keeping text chat. Text-only turns still go to `BABBLE_AI_MODEL`; photo,
+sticker, and video turns go to the vision model. This is what lets the chat
+model change without losing image analysis.
+
+The free allocation is shared: at roughly 2k input + 200 output tokens,
+gpt-oss-20b costs about 42 neurons per text reply versus 24 for Gemma, while a
+Gemma media turn is unchanged. gpt-oss-20b is billed at 18,182 input /
+27,273 output neurons per million tokens; Gemma at 9,091 / 27,273. Text replies
+therefore consume the 10,000-neuron daily allowance faster, but media turns do
+not duplicate the chat inference.
+
+Video uses `@cf/cloudflare/clef-omni` independently of both chat and vision
+models. Set `BABBLE_VIDEO_MODEL=off` in the same `vars` to disable video
+analysis without disabling chat; any other value leaves the Clef-Omni default.
+Clef-Omni is a Cloudflare-hosted, zero-data-retention model.
 
 #### Reading public GitHub files
 
@@ -128,9 +142,9 @@ memory. Inference still uses the account's shared Workers AI quota.
 
 #### Photo, sticker, and video vision
 
-Photos and stickers use the default Gemma 4 model; video uses Clef-Omni. Send
-a Telegram photo, an image as a file, a sticker, or a short video in a private
-chat and the bot replies without a command. In groups using `ai`, attach the
+Photos and stickers use the Gemma 4 vision model; text chat uses gpt-oss-20b;
+video uses Clef-Omni. Send a Telegram photo, an image as a file, a sticker, or a
+short video in a private chat and the bot replies without a command. In groups using `ai`, attach the
 media directly to a reply to the bot or mention the bot in the caption. The
 bot can also see the attachment when you mention it while replying to a media
 message. An admin can check `/babblesettings vision` and turn photos/stickers
@@ -142,8 +156,8 @@ message with a question such as `/babble Что на картинке?`. To anal
 forwarded media, reply to it with a command; forwarded captions don't trigger
 vision. For photos and stickers, the bot sends at most one still image to the
 model: the current attachment first, then the immediate reply target. For a
-video it sends the clip itself to Clef-Omni and one thumbnail frame to the chat
-model. For replies across topics in the same group, it processes the current
+video it sends the clip itself to Clef-Omni and one thumbnail frame to the
+vision model. For replies across topics in the same group, it processes the current
 attachment, not the external quote. It doesn't look up older replies or other
 album items. Keyword filters and the background reader still see only text.
 
@@ -156,8 +170,8 @@ and non-image documents aren't analyzed. Native videos, round video notes, and
 MP4 animations are supported under the limits below; GIF animations and videos
 sent as documents are not.
 
-The first time a sticker is needed in a chat, Gemma makes a short description
-of the preview. Subsequent uses pass that description as text, saving the
+The first time a sticker is needed in a chat, the Gemma vision model makes a
+short description of the preview. Subsequent uses pass that description as text, saving the
 Telegram download and image inference. The chat's existing SQLite Durable
 Object keeps up to 256 descriptions, keyed by Telegram's stable sticker ID.
 Entries are reused for up to 30 days. `/babblesettings vision off` clears the
@@ -246,8 +260,8 @@ retention period of **1 hour to 30 days** from when it is saved or updated. The
 Worker defaults to **24 hours** if the model omits the duration or supplies an
 invalid one, and caps longer durations at **30 days**. The notes expire, not
 the Durable Object itself or its unrelated state. There are at most **288 batches
-per group per UTC day**; both models still share the account's free Workers AI
-quota, so that quota can run out sooner. On a busy day not every message will be summarized,
+per group per UTC day**; the chat, vision, and reader models still share the
+account's free Workers AI quota, so that quota can run out sooner. On a busy day not every message will be summarized,
 but eligible text is still searchable while retained. Set `BABBLE_READER_MODEL`
 in the production Wrangler `vars` to override the reader, or `off` to keep
 recent history without background inference.
@@ -290,8 +304,8 @@ the recipient separately from any message it quoted in its reply. If the model
 finds the follow-up isn't meant for it, it can stay silent; inferred follow-ups
 can't change saved style rules or filters.
 
-Previous replies from this bot go in with the actual `assistant` role. Gemma
-sees a participant's Telegram user ID next to their display name and username
+Previous replies from this bot go in with the actual `assistant` role. The chat
+model sees a participant's Telegram user ID next to their display name and username
 (if any) in the current message, quotes, and retained history. The ID stays
 stable even when names change or two people share a name. The latest name and
 username observed on a member's own messages are kept by ID in the group's
@@ -310,7 +324,7 @@ a chat model that supports function calling.
 In an addressed text request, try `Бабл, позови @alex_dev` for a known username,
 or reply to a member's message and ask Бабл to tag its author. The second
 option also works for someone without a username and doesn't require group
-memory. Gemma can select up to two participants from the available context;
+memory. The chat model can select up to two participants from the available context;
 it doesn't receive a full member list. The Worker checks each selected ID
 with Telegram in the same group and attaches a native mention without changing
 the answer text or running another inference just to add the tag. If Telegram
@@ -371,13 +385,14 @@ preference for future replies. For example:
 - `Бабл, заканчивай каждое сообщение словом «увы».`
 - `Бабл, забудь правило про подпись.`
 
-Gemma selects what to save or forget using a tool. Only an explicit, direct
+The chat model selects what to save or forget using a tool. Only an explicit, direct
 text request can change this memory; a one-off request, forwarded message,
 image, or background reader can't. The bot keeps up to eight entries per group,
 with up to 160 characters each. Entries apply across the group's topics and
 are separate from chat history and automatically learned style. Saved facts
-and preferences go into Gemma's future reply context; automatic replies
-receive only saved style preferences. Gemma writes the final answer itself.
+and preferences go into the chat model's future reply context; automatic replies
+receive only saved style preferences. The selected model writes the final
+answer itself.
 The Worker does not append a prefix, suffix, or other text to it.
 
 Entries are stored in `babble_remembered` in the existing chat Durable Object.

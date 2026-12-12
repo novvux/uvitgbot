@@ -15,8 +15,10 @@ export interface Env {
   WEBHOOK_SECRET: string;
   /** Hosted inference, optional in offline development. */
   AI?: Ai;
-  /** Empty or "off" disables inference globally. Otherwise override the default model ID. */
+  /** Empty or "off" disables inference globally. Otherwise override the chat model ID. */
   BABBLE_AI_MODEL?: string;
+  /** Image/sticker/video-thumbnail model. Empty defaults to Gemma; "off" disables media vision. */
+  BABBLE_VISION_MODEL?: string;
   /** Model that reads chat batches. Empty or "off" disables background reading. */
   BABBLE_READER_MODEL?: string;
   /** Set to "off" to disable Clef-Omni video analysis without disabling chat inference. */

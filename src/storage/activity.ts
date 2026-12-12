@@ -10,7 +10,8 @@ import type { HistoryQuery, MemoryAction, MemoryContext, MemoryMode } from "../b
 import { mergePreferenceExpiry, PREFERENCE_TTL_MS } from "../babble/preferences";
 import type { HistoryMessage, MemberIdentity, MemoryInput, ReplyAnchor, Speaker } from "../babble/thread";
 import type { MentionReferences } from "../babble/mentions";
-import { babbleAiModel, supportsBabbleVision } from "../babble/ai";
+import { babbleAiModel } from "../babble/ai";
+import { babbleVisionModel, supportsBabbleVision } from "../babble/models.ts";
 import { babbleReaderModel, runMemoryAlarm } from "../babble/reader";
 import { ChatRequestedMemory } from "../babble/rules";
 import type { RememberChange, RememberResult, RememberSettingsAction } from "../babble/rules";
@@ -244,7 +245,7 @@ export class ChatActivity extends DurableObject<Env> {
 
   babbleStickerDescription(sticker: Sticker, privateChat: boolean, deadline: number, claim?: MediaReactionClaim) {
     const ai = this.env.AI;
-    const model = babbleAiModel(this.env.BABBLE_AI_MODEL);
+    const model = babbleVisionModel(this.env);
     if (!ai || !model || !supportsBabbleVision(model)) return;
     const enabled = () => {
       if (privateChat) return true;

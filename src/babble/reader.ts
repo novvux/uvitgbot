@@ -1,6 +1,7 @@
 import { Api, GrammyError } from "grammy";
 import type { Env } from "../types";
 import { AI_TIMEOUT_MS, BabbleAiError, babbleAiFailure, babbleAiModel, generateAiBabble, runBabbleCompletion, skipAiReply } from "./ai";
+import { toolSelectionOptions } from "./models.ts";
 import { FILTER_TOOLS, parseFilterAction } from "./filters";
 import { DEFAULT_NOTE_TTL_HOURS, MAX_NOTES_PER_BATCH, MAX_NOTE_TTL_HOURS, MAX_READER_POLL_MINUTES, MIN_READER_POLL_MINUTES } from "./memory";
 import type { ChatMemory, ReaderBatch, ReaderResult } from "./memory";
@@ -105,7 +106,7 @@ async function readBatch(ai: Ai, model: string, batch: ReaderBatch, memory: Chat
       max_completion_tokens: 640,
       chat_template_kwargs: { enable_thinking: false },
       temperature: 0.2,
-      ...(tools ? { tools: FILTER_TOOLS, tool_choice: "auto", parallel_tool_calls: false } : { response_format: { type: "json_object" } }),
+      ...(tools ? { tools: FILTER_TOOLS, ...toolSelectionOptions(model) } : { response_format: { type: "json_object" } }),
     }, deadline);
     const tool = completion.tool;
     if (tools && tool && (tool.function.name === "filter_add" || tool.function.name === "filter_remove")) {

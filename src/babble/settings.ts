@@ -1,8 +1,9 @@
 import type { Context } from "grammy";
 import type { Command } from "../commands/types";
 import type { Env } from "../types";
-import { AI_TIMEOUT_MS, babbleAiModel, supportsBabbleVision } from "./ai";
+import { AI_TIMEOUT_MS, babbleAiModel } from "./ai";
 import { babbleVideoModel } from "./video";
+import { babbleVisionModel, supportsBabbleVision } from "./models.ts";
 import type { BabbleSettings } from "./storage";
 import { findMatchingFilter, MAX_FILTER_CONTEXT_LENGTH } from "./filters";
 import type { FilterAction, FilterOutcome, FilterResult } from "./filters";
@@ -30,9 +31,10 @@ const MEMORY_USAGE = [
 ].join("\n");
 
 function visionStatus(env: Env, { mode, vision, video }: Pick<BabbleSettings, "mode" | "vision" | "video">): string {
+  const visionModel = babbleVisionModel(env);
   const photo = !vision ? "Просмотр фото и стикеров: выключен."
     : mode !== "ai" ? "Просмотр фото и стикеров: на паузе (нужен режим ai)."
-      : !env.AI || !supportsBabbleVision(babbleAiModel(env.BABBLE_AI_MODEL))
+      : !env.AI || !visionModel || !supportsBabbleVision(visionModel)
         ? "Просмотр фото и стикеров: недоступен с текущими настройками Workers AI."
         : "Просмотр фото и стикеров: включён (/babble, упоминания и ответы боту).\nРежим memory proactive также может ставить реакции на новые фото и стикеры без команды.";
   const clip = !vision ? "Просмотр видео: выключен вместе с общим просмотром медиа."
@@ -52,7 +54,10 @@ function status(ctx: Context, env: Env, { mode, memory, vision, video, pollMinut
     const model = babbleAiModel(env.BABBLE_AI_MODEL);
     if (!model) lines.push("ИИ выключен в настройках Worker (BABBLE_AI_MODEL).");
     else if (!env.AI) lines.push("ИИ недоступен: у этого Worker нет привязки AI.");
-    else lines.push(`Модель Workers AI: ${model}.`);
+    else {
+      lines.push(`Модель чата: ${model}.`);
+      lines.push(`Модель зрения: ${babbleVisionModel(env) ?? "выключена"}.`);
+    }
     if (ctx.msg?.has_protected_content) lines.push("Защищённый текст не передаётся в ИИ.");
     if (ctx.msg?.sender_chat) lines.push("Для ИИ отправьте /babble от своего имени, а не от имени группы или канала.");
   }

@@ -2,7 +2,8 @@ import type { Api } from "grammy";
 import type { Document, Message, PhotoSize, Sticker } from "grammy/types";
 import { imageSize } from "image-size";
 import type { Env } from "../types";
-import { BabbleAiError, babbleAiModel, supportsBabbleVision } from "./ai";
+import { BabbleAiError } from "./ai";
+import { babbleVisionModel, supportsBabbleVision } from "./models.ts";
 import { babbleVideoModel, videoLabel } from "./video";
 import type { BabbleVideo } from "./video";
 
@@ -69,7 +70,8 @@ export function viewableUserMessage(message: Message): boolean {
 export function canUseBabbleMedia(media: BabbleMedia, env: Env): boolean {
   if (!env.AI) return false;
   if (media.kind === "video") return !!babbleVideoModel(env);
-  return supportsBabbleVision(babbleAiModel(env.BABBLE_AI_MODEL));
+  const vision = babbleVisionModel(env);
+  return !!vision && supportsBabbleVision(vision);
 }
 
 export function canSeeIncomingMedia(message: Message, env: Env): boolean {
@@ -211,7 +213,7 @@ export async function prepareBabbleVisual(
   if (media.kind === "video") {
     const activity = env.CHAT_ACTIVITY.getByName(String(chatId));
     // Typed video facts also work with a text-only chat model; don't attach an image it cannot read.
-    const attachThumbnail = supportsBabbleVision(babbleAiModel(env.BABBLE_AI_MODEL));
+    const attachThumbnail = supportsBabbleVision(babbleVisionModel(env));
     const thumbnail = () => attachThumbnail ? loadBabbleImage(api, env, media).catch((error: unknown) => {
       if (error instanceof BabbleVisionError) return undefined;
       throw error;

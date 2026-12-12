@@ -13,7 +13,9 @@
 		"crons": ["0 09 * * *"] // Every day at UTC.
 	},
 	"vars": {
-		"DAILY_PHOTO_CHAT_ID": "-1003709176887"
+		"DAILY_PHOTO_CHAT_ID": "-1003709176887",
+		"BABBLE_AI_MODEL": "@cf/openai/gpt-oss-20b",
+		"BABBLE_VISION_MODEL": "@cf/google/gemma-4-26b-a4b-it"
 	},
 	"ai": { "binding": "AI", "remote": true },
 	"durable_objects": {
@@ -36,7 +38,7 @@
 	// AI is a remote-only binding. This environment never connects to live resources.
 	"env": {
 		"offline": {
-			"vars": { "BABBLE_AI_MODEL": "off", "BABBLE_VIDEO_MODEL": "off" },
+			"vars": { "BABBLE_AI_MODEL": "off", "BABBLE_VISION_MODEL": "off", "BABBLE_VIDEO_MODEL": "off" },
 			"durable_objects": {
 				"bindings": [
 					{ "name": "CHAT_ACTIVITY", "class_name": "ChatActivity" },
