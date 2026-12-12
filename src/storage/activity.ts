@@ -15,6 +15,8 @@ import { babbleReaderModel, runMemoryAlarm } from "../babble/reader";
 import { ChatRequestedMemory } from "../babble/rules";
 import type { RememberChange, RememberResult, RememberSettingsAction } from "../babble/rules";
 import { StickerCache } from "../babble/stickers";
+import { VideoCache, babbleVideoModel } from "../babble/video";
+import type { BabbleVideo } from "../babble/video";
 import type { MediaReactionClaim } from "../babble/vision";
 import { WEB_READ_BOT_LIMIT, WEB_READ_CHAT_LIMIT } from "../babble/web";
 import type { Env } from "../types";
@@ -40,6 +42,7 @@ export class ChatActivity extends DurableObject<Env> {
   #memory: ChatMemory;
   #requestedMemory?: ChatRequestedMemory;
   #stickers?: StickerCache;
+  #videos?: VideoCache;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -211,9 +214,22 @@ export class ChatActivity extends DurableObject<Env> {
     return this.#stickers ??= new StickerCache(this.ctx.storage);
   }
 
+  private videoCache(): VideoCache {
+    return this.#videos ??= new VideoCache(this.ctx.storage);
+  }
+
   babbleVisionSettings(enabled?: boolean) {
     const settings = configureBabbleVision(this.ctx.storage.kv, enabled);
-    if (enabled === false) this.stickerCache().clear();
+    if (enabled === false) {
+      this.stickerCache().clear();
+      this.videoCache().clear();
+    }
+    return settings;
+  }
+
+  babbleVideoSettings(enabled?: boolean) {
+    const settings = configureBabbleVision(this.ctx.storage.kv, undefined, enabled);
+    if (enabled === false) this.videoCache().clear();
     return settings;
   }
 
@@ -221,8 +237,9 @@ export class ChatActivity extends DurableObject<Env> {
     return configureBabbleVision(this.ctx.storage.kv).vision ? this.#memory.claimMediaReaction(id, sentAt) : undefined;
   }
 
-  babbleMediaReactionCurrent(revision: number, sentAt: number): boolean {
-    return configureBabbleVision(this.ctx.storage.kv).vision && this.#memory.mediaReactionCurrent(revision, sentAt);
+  babbleMediaReactionCurrent(revision: number, sentAt: number, kind: "photo" | "video" = "photo"): boolean {
+    const { vision, video } = configureBabbleVision(this.ctx.storage.kv);
+    return vision && (kind !== "video" || video) && this.#memory.mediaReactionCurrent(revision, sentAt);
   }
 
   babbleStickerDescription(sticker: Sticker, privateChat: boolean, deadline: number, claim?: MediaReactionClaim) {
@@ -237,6 +254,20 @@ export class ChatActivity extends DurableObject<Env> {
     };
     if (!enabled()) return;
     return this.stickerCache().describe(this.env, ai, model, sticker, deadline, enabled);
+  }
+
+  babbleVideoDescription(video: BabbleVideo, privateChat: boolean, deadline: number, claim?: MediaReactionClaim) {
+    const ai = this.env.AI;
+    const model = babbleVideoModel(this.env);
+    if (!ai || !model) return;
+    const enabled = () => {
+      if (privateChat) return true;
+      if (claim) return this.babbleMediaReactionCurrent(claim.revision, claim.sentAt, "video");
+      const { mode, vision, video: videoEnabled } = this.babbleVisionSettings();
+      return mode === "ai" && vision && videoEnabled;
+    };
+    if (!enabled()) return;
+    return this.videoCache().describe(this.env, ai, model, video, deadline, enabled);
   }
 
   async babbleMemorySettings(chatId: number, action?: MemoryAction): Promise<BabbleStatus> {

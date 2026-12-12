@@ -19,6 +19,8 @@ export interface Env {
   BABBLE_AI_MODEL?: string;
   /** Model that reads chat batches. Empty or "off" disables background reading. */
   BABBLE_READER_MODEL?: string;
+  /** Set to "off" to disable Clef-Omni video analysis without disabling chat inference. */
+  BABBLE_VIDEO_MODEL?: string;
   /** KV namespace storing warnings, keyed per chat + user. */
   MODERATION: KVNamespace;
   /** SQLite-backed group activity and Babble state, keyed by Telegram chat ID. */

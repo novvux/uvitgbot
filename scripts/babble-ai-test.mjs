@@ -59,10 +59,13 @@ const webText = "export const answer = 42;\n";
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aChkAAAAASUVORK5CYII=", "base64");
 const widePng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAABkAAAAABCAMAAACxBpJmAAAAA1BMVEUAAP+KeNJXAAAAFUlEQVQ4y2NgGAWjYBSMglEwCsgAAAZBAAFUSEBMAAAAAElFTkSuQmCC", "base64");
 const webp = Buffer.from("UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoIAAgAAgA0JaQAA3AA/vuUAAA=", "base64");
+// Minimal ISO-BMFF header: the video loader only needs a valid `ftyp` box before Clef sees it.
+const mp4 = Buffer.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 2, 0]);
 const imagePart = (mime, bytes) => ({ type: "image_url", image_url: { url: `data:image/${mime};base64,${bytes.toString("base64")}` } });
 const stickerDescription = "Белый кот машет лапой.";
 const stickerReply = "Вижу тестовый стикер.";
 const photoReply = "Вижу тестовую фотографию.";
+const videoReply = "Вижу тестовое видео.";
 const exactReply = "  Это текст модели: @имя.\nБез добавленной подписи.  ";
 const webModelReply = `Вот разбор файла.\n\nПодробности: ${githubRaw}`;
 const completion = (content) => ({ choices: [{ message: { content, reasoning_content: "Не показывать" } }] });
@@ -120,7 +123,28 @@ const mock = createServer(async (req, res) => {
       res.writeHead(200, { "content-type": preview ? "image/png" : "image/webp" }).end(preview ? png : webp);
       return;
     }
+    if (req.url.startsWith("/file/botFAKE/videos/")) {
+      assert.equal(req.method, "GET");
+      downloads.push(method);
+      if (holdDownload) await holdDownload;
+      if (method.startsWith("invalid-video")) res.writeHead(200, { "content-type": "video/mp4" }).end("Not a video");
+      else res.writeHead(200, { "content-type": "video/mp4" }).end(mp4);
+      return;
+    }
     if (req.url === "/test/ai") {
+      if (payload.model === "@cf/cloudflare/clef-omni") {
+        calls.push({ ...payload, prompt: payload.input, image: undefined });
+        const answers = {
+          setting: { type: "choice", choice: "indoor", confidence: 0.9, probabilities: { indoor: 0.9, outdoor: 0.1 } },
+          action: { type: "choice", choice: "talking", confidence: 0.8, probabilities: { talking: 0.8, static: 0.2 } },
+          tone: { type: "choice", choice: "funny", confidence: 0.7, probabilities: { funny: 0.7, neutral: 0.3 } },
+          people: { type: "noul", noul: 0.95 }, animal: { type: "noul", noul: 0.05 },
+          speech: { type: "noul", noul: 0.9 }, music: { type: "noul", noul: 0.1 },
+          on_screen_text: { type: "noul", noul: 0.1 },
+        };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ answers }));
+        return;
+      }
       const content = payload.input.messages.findLast(({ role }) => role === "user").content;
       const prompt = JSON.parse(Array.isArray(content) ? content[0].text : content);
       const image = Array.isArray(content) ? content[1] : undefined;
@@ -145,6 +169,7 @@ const mock = createServer(async (req, res) => {
         : prompt.reaction_emojis ? prompt.message === "Недопустимый ответ" ? "🌟" : "❤️"
         : webSource ? prompt.request === "Что делает этот файл?" ? webModelReply
           : `Вот разбор файла.\n\nИсточник: ${webSource.url}${webSource.truncated ? " (прочитано только начало файла)" : ""}`
+        : prompt.video_description ? videoReply
         : prompt.sticker_description ? stickerReply
         : image ? photoReply
         : prompt.request === "Сохрани дословный ответ модели" ? exactReply
@@ -179,6 +204,7 @@ const mock = createServer(async (req, res) => {
         file_path: payload.file_id === "invalid-path" ? "photos/../secret.png"
           : payload.file_id.startsWith("document-") ? `documents/${payload.file_id}.png`
           : payload.file_id.startsWith("sticker-") ? `stickers/${payload.file_id}.${payload.file_id.endsWith("preview") ? "png" : "webp"}`
+          : payload.file_id.startsWith("video-") || payload.file_id.startsWith("invalid-video") ? `videos/${payload.file_id}.mp4`
           : `photos/${payload.file_id}.png` };
     } else if (method === "sendMessage") {
       sent.push(payload);
@@ -799,6 +825,119 @@ try {
   const afterFreshPhoto = files.length;
   assert.equal(await send(stickerUpdate(makeSticker("sticker-after-photo"), photoFields)), undefined);
   assert.equal(files.length, afterFreshPhoto, "automatic photo and sticker reactions share a cooldown");
+
+  const videoChat = { ...group, id: group.id - 26, is_forum: true };
+  const videoTopic = { ...topic, message_thread_id: 47 };
+  const videoFields = { chat: videoChat, ...videoTopic };
+  const videoAdmin = { ...videoFields, from: admin };
+  await send(command("/babblesettings ai", videoAdmin));
+  await send(command("/babblesettings memory on", videoAdmin));
+  await send(command("/babblesettings video on", videoAdmin));
+  const videoThumb = (id = "thumb-video") => ({ file_id: id, file_unique_id: `u-${id}`, width: 320, height: 180, file_size: 1000 });
+  const makeVideo = (file_id, fields = {}) => ({ file_id, file_unique_id: `u-${file_id}`, duration: 12,
+    width: 640, height: 360, file_size: 1000, mime_type: "video/mp4", thumbnail: videoThumb(), ...fields });
+  const videoMessage = update(undefined, { ...videoFields, video: makeVideo("video-main"), caption: "Подпись к видео" });
+  const videoCommand = (target = videoMessage.message, fields = videoFields) =>
+    command("/babble Опиши видео", { ...fields, reply_to_message: target });
+  const expectedVideoFacts = "Видео 0:12, 640×360. Сцена: в помещении. Действие: разговор. Тон: смешное. Люди: да. Животные: нет. Речь: да. Музыка: нет. Текст на экране: нет.";
+
+  async function videoAnswer(delivery, expected = expectedVideoFacts, source = "reply_target") {
+    const before = { calls: calls.length, sent: sent.length, files: files.length };
+    assert.equal(await send(delivery), undefined, "acknowledge the video command without an immediate reply");
+    await waitFor(() => calls.length >= before.calls + 2 && sent.length > before.sent);
+    const [clef, completion] = calls.slice(before.calls, before.calls + 2);
+    assert.equal(clef.model, "@cf/cloudflare/clef-omni");
+    assert.equal(clef.input.model, "clef-omni");
+    assert.equal(clef.input.videos.length, 1);
+    assert.equal(clef.input.videos[0].content_type, "video/mp4");
+    assert.equal(Buffer.from(clef.input.videos[0].base64, "base64").subarray(4, 8).toString(), "ftyp");
+    assert.ok(clef.input.questions.action);
+    assert.match(clef.input.state, /describe_video/u);
+    assert.equal(completion.model, DEFAULT_BABBLE_AI_MODEL);
+    assert.equal(completion.prompt.request, "Опиши видео");
+    assert.equal(completion.prompt.video_description, expected);
+    assert.equal(completion.prompt.attachment_source, source);
+    assert.deepEqual(completion.image, imagePart("png", png));
+    assert.equal(sent[before.sent].text, videoReply);
+    return { clef, completion, before };
+  }
+
+  const beforeProactiveVideo = { calls: calls.length, files: files.length };
+  assert.equal(await send(videoMessage), undefined);
+  await delay(30);
+  assert.equal(calls.length, beforeProactiveVideo.calls, "videos are not analyzed without addressing the bot");
+  assert.equal(files.length, beforeProactiveVideo.files);
+
+  const firstVideo = await videoAnswer(videoCommand());
+  assert.deepEqual(files.slice(firstVideo.before.files), ["video-main", "thumb-video"]);
+  assert.deepEqual(downloads.slice(-2), ["video-main.mp4", "thumb-video.png"]);
+
+  const cacheStart = { calls: calls.length, files: files.length, sent: sent.length };
+  assert.equal(await send(videoCommand()), undefined);
+  await waitFor(() => calls.length > cacheStart.calls && sent.length > cacheStart.sent);
+  assert.equal(calls.length, cacheStart.calls + 1, "cached facts skip the video model");
+  assert.equal(calls.at(-1).prompt.video_description, expectedVideoFacts);
+  assert.deepEqual(files.slice(cacheStart.files), ["thumb-video"], "a cached video still needs its preview frame");
+
+  await send(command("/babblesettings video off", videoAdmin));
+  const videoOff = { calls: calls.length, files: files.length };
+  assert.match((await send(videoCommand())).text, /Просмотр видео выключен/u);
+  assert.equal(calls.length, videoOff.calls);
+  assert.equal(files.length, videoOff.files);
+  await send(command("/babblesettings video on", videoAdmin));
+
+  const fallbackFacts = "Видео 0:12, 640×360. Полный разбор недоступен; приложен только кадр-превью.";
+  async function fallbackVideoAnswer(delivery) {
+    const before = { calls: calls.length, sent: sent.length };
+    assert.equal(await send(delivery), undefined);
+    await waitFor(() => calls.length > before.calls && sent.length > before.sent);
+    assert.equal(calls.length, before.calls + 1, "a rejected clip goes straight to the thumbnail");
+    assert.equal(calls.at(-1).prompt.video_description, fallbackFacts);
+    assert.deepEqual(calls.at(-1).image, imagePart("png", png));
+    assert.equal(sent[before.sent].text, videoReply);
+  }
+
+  const oversizedVideo = update(undefined, { ...videoFields, video: makeVideo("video-big", { file_size: 9 * 1024 * 1024 }) });
+  const oversizedStart = { calls: calls.length, files: files.length, downloads: downloads.length };
+  await fallbackVideoAnswer(videoCommand(oversizedVideo.message));
+  assert.deepEqual(files.slice(oversizedStart.files), ["thumb-video"], "reject by file_size before downloading the clip");
+  assert.deepEqual(downloads.slice(oversizedStart.downloads), ["thumb-video.png"]);
+
+  const invalidVideo = update(undefined, { ...videoFields, video: makeVideo("invalid-video") });
+  const invalidStart = { calls: calls.length, files: files.length, downloads: downloads.length };
+  await fallbackVideoAnswer(videoCommand(invalidVideo.message));
+  assert.deepEqual(files.slice(invalidStart.files), ["invalid-video", "thumb-video"]);
+  assert.deepEqual(downloads.slice(invalidStart.downloads), ["invalid-video.mp4", "thumb-video.png"]);
+
+  const noPreviewVideo = update(undefined, { ...videoFields,
+    video: makeVideo("video-no-preview", { file_size: 9 * 1024 * 1024, thumbnail: undefined }) });
+  const noPreviewStart = { calls: calls.length, files: files.length, sent: sent.length };
+  assert.equal(await send(videoCommand(noPreviewVideo.message)), undefined);
+  await waitFor(() => sent.length > noPreviewStart.sent);
+  assert.match(sent[noPreviewStart.sent].text, /Видео слишком большое/u);
+  assert.equal(calls.length, noPreviewStart.calls);
+  assert.equal(files.length, noPreviewStart.files, "no clip or preview download when the thumbnail is unavailable");
+
+  const videoNote = update(undefined, { ...videoFields, video_note: { file_id: "video-note", file_unique_id: "u-video-note",
+    length: 480, duration: 5, file_size: 1000, thumbnail: videoThumb("thumb-note") } });
+  await videoAnswer(videoCommand(videoNote.message),
+    "Видео 0:05, 480×480. Сцена: в помещении. Действие: разговор. Тон: смешное. Люди: да. Животные: нет. Речь: да. Музыка: нет. Текст на экране: нет.");
+  assert.deepEqual(files.slice(-2), ["video-note", "thumb-note"]);
+
+  const textVideoChat = { ...group, id: group.id - 27 };
+  const textVideoFields = { chat: textVideoChat, ...videoTopic };
+  await send(command("/babblesettings ai", { ...textVideoFields, from: admin }));
+  await send(command("/babblesettings memory on", { ...textVideoFields, from: admin }));
+  const textVideo = update(undefined, { ...textVideoFields, video: makeVideo("video-text-only"), caption: "Видео" });
+  const textVideoStart = { calls: calls.length, files: files.length, sent: sent.length };
+  assert.equal(await send(videoCommand(textVideo.message, textVideoFields), { "x-test-ai-setup": "text-only" }), undefined);
+  await waitFor(() => calls.length >= textVideoStart.calls + 2 && sent.length > textVideoStart.sent);
+  assert.equal(calls[textVideoStart.calls].model, "@cf/cloudflare/clef-omni");
+  assert.equal(calls[textVideoStart.calls + 1].model, "@cf/meta/llama-3.2-3b-instruct");
+  assert.equal(calls[textVideoStart.calls + 1].image, undefined, "a text-only model must not receive a thumbnail image");
+  assert.equal(calls[textVideoStart.calls + 1].prompt.video_description, expectedVideoFacts);
+  assert.deepEqual(files.slice(textVideoStart.files), ["video-text-only"], "skip the thumbnail download for a text-only model");
+  assert.equal(sent[textVideoStart.sent].text, videoReply);
 
   const webChat = { ...group, id: group.id - 21 };
   const webFields = { chat: webChat, ...topic };

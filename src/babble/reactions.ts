@@ -2,9 +2,9 @@ import { Api, GrammyError } from "grammy";
 import type { Message, ReactionTypeEmoji } from "grammy/types";
 import type { BotContext } from "../commands/types";
 import type { Env } from "../types";
-import { AI_TIMEOUT_MS, babbleAiFailure, babbleAiModel, babbleAiText, generateBabbleReaction, supportsBabbleVision } from "./ai";
+import { AI_TIMEOUT_MS, babbleAiFailure, babbleAiModel, babbleAiText, generateBabbleReaction } from "./ai";
 import { safeParent } from "./thread";
-import { BabbleVisionError, babbleMedia, canSeeIncomingMedia, prepareBabbleVisual, viewableUserMessage } from "./vision";
+import { BabbleVisionError, babbleMedia, canSeeIncomingMedia, canUseBabbleMedia, prepareBabbleVisual, viewableUserMessage } from "./vision";
 import type { MediaReactionClaim } from "./vision";
 
 export type ReactionEmoji = ReactionTypeEmoji["emoji"];
@@ -39,7 +39,7 @@ async function reactToMessage(env: Env, target: Message, enabled: () => Promise<
   const model = babbleAiModel(env.BABBLE_AI_MODEL);
   const media = babbleMedia(target);
   const text = babbleAiText(target.text ?? target.caption);
-  if (!ai || !model || (media ? !supportsBabbleVision(model) : !text)) return;
+  if (!ai || !model || (media ? !canUseBabbleMedia(media, env) : !text)) return;
   try {
     if (!await enabled()) return;
     const api = new Api(env.BOT_TOKEN, { apiRoot: env.TELEGRAM_API_ROOT, timeoutSeconds: 5 });
@@ -68,13 +68,15 @@ export async function replyBabbleReaction(ctx: BotContext, env: Env): Promise<vo
   ctx.defer(reactToMessage(env, target, async () => {
     if (privateChat) return true;
     const settings = await activity.babbleVisionSettings();
-    return settings.mode === "ai" && (!media || settings.vision);
+    return settings.mode === "ai" && (!media || (settings.vision && (media.kind !== "video" || settings.video)));
   }));
 }
 
 export async function queueMediaReaction(message: Message, env: Env, execution: ExecutionContext): Promise<void> {
-  // Image files are processed when sent to the bot, not as unsolicited group media.
-  if (!canSeeIncomingMedia(message, env) || babbleMedia(message)?.kind === "document") return;
+  // Image files and videos are processed when sent to the bot, not as unsolicited group media.
+  // Video inference costs an order of magnitude more neurons than a still photo.
+  const media = babbleMedia(message);
+  if (!canSeeIncomingMedia(message, env) || media?.kind === "document" || media?.kind === "video") return;
   const activity = env.CHAT_ACTIVITY.getByName(String(message.chat.id));
   const sentAt = message.date * 1000;
   // Reserve before acknowledging the update, so later opt-ins cannot pick up older media.

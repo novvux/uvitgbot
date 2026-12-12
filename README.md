@@ -15,6 +15,7 @@ Telegram group bot for fun commands, activity rankings, and warnings, running on
 | `/pick pizza \| tacos \| sushi` | everyone | pick one option at random |
 | `/babble [text]` | everyone | ask Babble for a Workers AI reply |
 | `/babblesettings status` / `ai` / `off` | group admins | inspect settings, enable, or pause Babble |
+| `/babblesettings vision` / `video` | group admins | inspect or toggle photo/sticker and video analysis |
 | `/warn <reason>` | group admins | reply to warn a member; 3 warnings trigger a 1-hour mute |
 | `/warns` | group admins | reply to see a member's warnings |
 
@@ -64,6 +65,8 @@ Babble uses Workers AI. Group admins use `/babblesettings`:
 | `status` (or no argument) | Show whether Babble is enabled and list its settings |
 | `ai` | Enable Workers AI replies in the group |
 | `off` | Pause replies and memory collection |
+| `vision` | Show or toggle photo and sticker analysis |
+| `video` | Show or toggle video analysis; video is on by default when vision is on |
 
 On upgrade, existing AI settings are preserved. Groups that used only Markov
 or legacy question-only mode stay off until an admin opts into AI. Old Markov
@@ -75,7 +78,7 @@ response. Commands take precedence. Ordinary text messages, bots, edits, and
 retries don't trigger ordinary replies. A bare `/babble` sent in reply to
 another message targets the original message; adding text after the command
 targets the command itself. Private chats use AI for `/babble`, photos, image
-files, and stickers.
+files, stickers, and videos.
 
 #### Workers AI
 
@@ -94,6 +97,11 @@ dev` uses the offline environment; `npm run test:babble-ai` uses mocks. If AI
 isn't responding, check `/babblesettings status` and `npx wrangler tail --env=""`.
 Inference failure logs include the model and error category, not the prompt or
 reply.
+
+Video uses `@cf/cloudflare/clef-omni` independently of `BABBLE_AI_MODEL`. Set
+`BABBLE_VIDEO_MODEL=off` in the same `vars` to disable video analysis without
+disabling chat; any other value leaves the Clef-Omni default. Clef-Omni is a
+Cloudflare-hosted, zero-data-retention model.
 
 #### Reading public GitHub files
 
@@ -118,30 +126,35 @@ without quotes, photos, chat history, or tools; the model is asked to give the
 source URL and say if the excerpt is truncated. The web turn isn't saved to
 memory. Inference still uses the account's shared Workers AI quota.
 
-#### Photo and sticker vision
+#### Photo, sticker, and video vision
 
-With the default Gemma 4 model, send a Telegram photo, an image as a file,
-or a sticker in a private chat and the bot replies without a command. In groups
-using `ai`, attach the image or sticker directly to a reply to the bot or
-mention the bot in the caption. The bot can also see the attachment when you
-mention it while replying to a media message. An admin can check
-`/babblesettings vision` or turn it off with `/babblesettings vision off`.
+Photos and stickers use the default Gemma 4 model; video uses Clef-Omni. Send
+a Telegram photo, an image as a file, a sticker, or a short video in a private
+chat and the bot replies without a command. In groups using `ai`, attach the
+media directly to a reply to the bot or mention the bot in the caption. The
+bot can also see the attachment when you mention it while replying to a media
+message. An admin can check `/babblesettings vision` and turn photos/stickers
+off with `/babblesettings vision off`; video has a separate
+`/babblesettings video` switch and is on by default when vision is on.
 
-You can put `/babble` at the start of an image caption or reply to a media
+You can put `/babble` at the start of a media caption or reply to a media
 message with a question such as `/babble Что на картинке?`. To analyze
 forwarded media, reply to it with a command; forwarded captions don't trigger
-vision. The bot sends at most one still image to the model: the current
-attachment first, then the immediate reply target. For replies across topics
-in the same group, it processes the current attachment, not the external
-quote. It doesn't look up older replies or other album items. Keyword filters
-and the background reader still see only text.
+vision. For photos and stickers, the bot sends at most one still image to the
+model: the current attachment first, then the immediate reply target. For a
+video it sends the clip itself to Clef-Omni and one thumbnail frame to the chat
+model. For replies across topics in the same group, it processes the current
+attachment, not the external quote. It doesn't look up older replies or other
+album items. Keyword filters and the background reader still see only text.
 
 The bot supports JPEG and PNG photos, plus JPEG, PNG, and WebP stickers and
 images sent as files. The image passed to the model is bounded to 1280 pixels
 per edge and 512 KiB; large image files can use a Telegram thumbnail if one is
 available. Static stickers can be read without a thumbnail; animated and video
-stickers require a thumbnail and aren't analyzed for motion. Protected media,
-videos, and non-image documents aren't analyzed.
+stickers require a thumbnail and aren't analyzed for motion. Protected media
+and non-image documents aren't analyzed. Native videos, round video notes, and
+MP4 animations are supported under the limits below; GIF animations and videos
+sent as documents are not.
 
 The first time a sticker is needed in a chat, Gemma makes a short description
 of the preview. Subsequent uses pass that description as text, saving the
@@ -151,6 +164,37 @@ Entries are reused for up to 30 days. `/babblesettings vision off` clears the
 chat's cache. The cache does not store images, downloadable file IDs, or
 conversation-specific replies. Vision turns aren't added to chat memory,
 though an ordinary photo caption can still be retained as text.
+
+##### Video
+
+Native Telegram videos, round video notes, and MP4 animations up to **8 MiB
+and 60 seconds** are sent to `@cf/cloudflare/clef-omni` through the `AI`
+binding. The model samples two frames per second and also hears the
+soundtrack. It returns short typed facts (setting, action, tone, people,
+animals, speech, music, on-screen text), not a free-form description; the chat
+model uses those facts plus a thumbnail frame to answer. This is the only
+Workers AI model that accepts video today.
+
+Longer or larger clips, and invalid MP4/WebM data, fall back to the Telegram
+thumbnail with a note that the full clip wasn't analyzed. Clips without a
+thumbnail get an error. Telegram's Bot API itself cannot download files larger
+than 20 MB. Video analysis uses 13,636 neurons per million input tokens: a
+60-second clip costs roughly 130–220 neurons, depending on resolution and
+audio. A chat gets at most **12 distinct video analyses per UTC day**; repeated
+clips reuse the cache and do not count. The free Workers AI allocation is
+10,000 neurons per day and is shared with every other AI feature.
+`BABBLE_VIDEO_MODEL=off` disables video globally
+without disabling chat; `/babblesettings video off` disables it per group and
+clears that chat's video cache.
+
+Typed facts are cached for up to 30 days, keyed by Telegram's stable file ID;
+the chat's Durable Object keeps up to 128 entries. The cache stores no video
+bytes, thumbnails, download IDs, or conversation-specific replies. Video is
+processed inside the chat's Durable Object because base64-encoding and
+serialising even a small clip exceeds the free Worker's 10 ms CPU budget.
+Clef-Omni is Cloudflare-hosted with zero data retention. Protected and
+forwarded videos are never sent to it, and videos are not analyzed
+proactively—only when addressed to the bot or explicitly reacted to.
 
 Reply with `/babble react` to request a native Telegram emoji reaction instead
 of a text reply. A bare `/babble` reply to a sticker also requests a reaction.

@@ -3,6 +3,8 @@ import type { Document, Message, PhotoSize, Sticker } from "grammy/types";
 import { imageSize } from "image-size";
 import type { Env } from "../types";
 import { BabbleAiError, babbleAiModel, supportsBabbleVision } from "./ai";
+import { babbleVideoModel, videoLabel } from "./video";
+import type { BabbleVideo } from "./video";
 
 const MAX_IMAGE_EDGE = 1280;
 const MAX_IMAGE_BYTES = 512 * 1024;
@@ -11,14 +13,47 @@ const PNG_HEADER = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const IMAGE_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 export type BabbleMedia = { kind: "photo"; sizes: readonly PhotoSize[] } | { kind: "document"; document: Document }
-  | { kind: "sticker"; sticker: Sticker };
-export type BabbleVisual = { kind: "photo"; url: string } | { kind: "sticker"; description: string };
+  | { kind: "sticker"; sticker: Sticker } | { kind: "video"; video: BabbleVideo };
+export type BabbleVisual = { kind: "photo"; url: string } | { kind: "sticker"; description: string }
+  | { kind: "video"; description: string; url?: string };
 export type MediaReactionClaim = { revision: number; sentAt: number };
 
+function animationVideo(animation: NonNullable<Message["animation"]>): BabbleVideo | undefined {
+  const mime = animation.mime_type?.toLowerCase();
+  const extension = /\.(?:mp4|webm|m4v)$/iu.test(animation.file_name ?? "");
+  // GIF animations are not videos and must not be sent to the video model.
+  if (!(mime?.startsWith("video/") || ((!mime || mime === "application/octet-stream") && extension))) return;
+  return {
+    file_id: animation.file_id, file_unique_id: animation.file_unique_id,
+    duration: animation.duration, width: animation.width, height: animation.height,
+    file_size: animation.file_size, mime_type: animation.mime_type, file_name: animation.file_name,
+    thumbnail: animation.thumbnail,
+  };
+}
+
 export function babbleMedia(message?: Message): BabbleMedia | undefined {
+  if (message?.video) {
+    return { kind: "video", video: {
+      file_id: message.video.file_id, file_unique_id: message.video.file_unique_id,
+      duration: message.video.duration, width: message.video.width, height: message.video.height,
+      file_size: message.video.file_size, mime_type: message.video.mime_type, file_name: message.video.file_name,
+      thumbnail: message.video.thumbnail,
+    } };
+  }
+  if (message?.video_note) {
+    return { kind: "video", video: {
+      file_id: message.video_note.file_id, file_unique_id: message.video_note.file_unique_id,
+      duration: message.video_note.duration, width: message.video_note.length, height: message.video_note.length,
+      file_size: message.video_note.file_size, mime_type: "video/mp4", thumbnail: message.video_note.thumbnail,
+    } };
+  }
+  if (message?.animation) {
+    const video = animationVideo(message.animation);
+    if (video) return { kind: "video", video };
+  }
   if (message?.photo?.length) return { kind: "photo", sizes: message.photo };
   if (message?.sticker) return { kind: "sticker", sticker: message.sticker };
-  const document = message?.animation ? undefined : message?.document;
+  const document = message?.document;
   if (!document) return;
   const mime = document.mime_type?.toLowerCase();
   const extension = /\.(?:jpe?g|png|webp)$/iu.test(document.file_name ?? "");
@@ -31,13 +66,19 @@ export function viewableUserMessage(message: Message): boolean {
   return !message.has_protected_content && !message.sender_chat && !message.via_bot && !!message.from && !message.from.is_bot;
 }
 
+export function canUseBabbleMedia(media: BabbleMedia, env: Env): boolean {
+  if (!env.AI) return false;
+  if (media.kind === "video") return !!babbleVideoModel(env);
+  return supportsBabbleVision(babbleAiModel(env.BABBLE_AI_MODEL));
+}
+
 export function canSeeIncomingMedia(message: Message, env: Env): boolean {
-  return message.message_id > 0 && !message.forward_origin && viewableUserMessage(message) && !!babbleMedia(message) &&
-    !!env.AI && supportsBabbleVision(babbleAiModel(env.BABBLE_AI_MODEL));
+  const media = babbleMedia(message);
+  return message.message_id > 0 && !message.forward_origin && viewableUserMessage(message) && !!media && canUseBabbleMedia(media, env);
 }
 
 export class BabbleVisionError extends Error {
-  readonly reason: "too_large" | "download" | "invalid_image" | "no_preview" | "timeout";
+  readonly reason: "too_large" | "download" | "invalid_image" | "invalid_video" | "no_preview" | "timeout" | "limit";
 
   constructor(reason: BabbleVisionError["reason"]) {
     super(reason);
@@ -92,6 +133,9 @@ function previewFileId(media: BabbleMedia): string | undefined {
   if (media.kind === "photo") {
     return media.sizes.filter(fitsImage).sort((a, b) => b.width * b.height - a.width * a.height)[0]?.file_id;
   }
+  if (media.kind === "video") {
+    return media.video.thumbnail && fitsImage(media.video.thumbnail) ? media.video.thumbnail.file_id : undefined;
+  }
   if (media.kind === "document") {
     return (media.document.file_size ?? 0) <= MAX_IMAGE_BYTES ? media.document.file_id : undefined;
   }
@@ -123,10 +167,10 @@ function checkImageDimensions(bytes: Uint8Array): void {
 
 /** Download one bounded still image, with a thumbnail fallback for large image files. */
 export async function loadBabbleImage(api: Api, env: Env, media: BabbleMedia): Promise<string> {
-  const thumbnail = media.kind === "document" ? media.document.thumbnail : undefined;
+  const thumbnail = media.kind === "document" ? media.document.thumbnail : media.kind === "video" ? media.video.thumbnail : undefined;
   const fallbackId = thumbnail && fitsImage(thumbnail) ? thumbnail.file_id : undefined;
   const fileId = previewFileId(media) ?? fallbackId;
-  if (!fileId) throw new BabbleVisionError(media.kind === "sticker" ? "no_preview" : "too_large");
+  if (!fileId) throw new BabbleVisionError(media.kind === "sticker" || media.kind === "video" ? "no_preview" : "too_large");
 
   const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
   const download = async (id: string) => {
@@ -142,7 +186,7 @@ export async function loadBabbleImage(api: Api, env: Env, media: BabbleMedia): P
     const bytes = await readImage(response);
     const type = imageType(bytes, media.kind !== "photo");
     if (!type) throw new BabbleVisionError("invalid_image");
-    // Telegram supplies dimensions for photos and stickers but not for documents.
+    // Telegram supplies dimensions for photos, stickers, and video thumbnails but not for documents.
     if (media.kind === "document") checkImageDimensions(bytes);
     return `data:${type};base64,${base64(bytes)}`;
   };
@@ -160,10 +204,35 @@ export async function loadBabbleImage(api: Api, env: Env, media: BabbleMedia): P
   }
 }
 
-/** Photos are ephemeral; sticker descriptions can be reused by both chat and reaction turns. */
+/** Photos are ephemeral; sticker descriptions and video facts can be reused by both chat and reaction turns. */
 export async function prepareBabbleVisual(
   api: Api, env: Env, chatId: number, privateChat: boolean, media: BabbleMedia, deadline: number, claim?: MediaReactionClaim,
 ): Promise<BabbleVisual | undefined> {
+  if (media.kind === "video") {
+    const activity = env.CHAT_ACTIVITY.getByName(String(chatId));
+    // Typed video facts also work with a text-only chat model; don't attach an image it cannot read.
+    const attachThumbnail = supportsBabbleVision(babbleAiModel(env.BABBLE_AI_MODEL));
+    const thumbnail = () => attachThumbnail ? loadBabbleImage(api, env, media).catch((error: unknown) => {
+      if (error instanceof BabbleVisionError) return undefined;
+      throw error;
+    }) : Promise.resolve(undefined);
+    let description: string;
+    try {
+      const result = await activity.babbleVideoDescription(media.video, privateChat, deadline, claim);
+      if (!result) return;
+      if ("visionError" in result) throw new BabbleVisionError(result.visionError);
+      if ("aiError" in result) throw new BabbleAiError(result.aiError.reason, result.aiError.code);
+      description = result.description;
+    } catch (error) {
+      // Oversized, unreadable, or temporarily unavailable clips still have a useful single frame.
+      if (!(error instanceof BabbleVisionError) && !(error instanceof BabbleAiError)) throw error;
+      const url = await thumbnail();
+      if (!url) throw error;
+      return { kind: "video", description: `${videoLabel(media.video)}. Полный разбор недоступен; приложен только кадр-превью.`, url };
+    }
+    // A missing thumbnail must not discard the typed facts about the video.
+    return { kind: "video", description, url: await thumbnail() };
+  }
   if (media.kind !== "sticker") return { kind: "photo", url: await loadBabbleImage(api, env, media) };
   const activity = env.CHAT_ACTIVITY.getByName(String(chatId));
   const result = await activity.babbleStickerDescription(media.sticker, privateChat, deadline, claim);

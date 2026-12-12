@@ -31,7 +31,7 @@ function mockAi(env: Env): Ai {
 
 export class ChatActivity extends AppChatActivity {
   constructor(ctx: DurableObjectState, env: Env) {
-    super(ctx, { ...env, AI: mockAi(env) });
+    super(ctx, { ...env, AI: mockAi(env), BABBLE_VIDEO_MODEL: "on" });
   }
 
   testAlarmTime(): Promise<number | null> {
@@ -186,6 +186,7 @@ export default {
       ...env,
       AI: setup === "missing" ? undefined : mockAi(env),
       BABBLE_AI_MODEL: setup === "disabled" ? "off" : setup === "text-only" ? "@cf/meta/llama-3.2-3b-instruct" : env.BABBLE_AI_MODEL,
+      BABBLE_VIDEO_MODEL: setup === "video-off" ? "off" : "on",
     }, execution);
   },
 };

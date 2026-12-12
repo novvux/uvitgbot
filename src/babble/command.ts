@@ -2,7 +2,7 @@ import { Api, Context, GrammyError } from "grammy";
 import type { BotContext, Command } from "../commands/types";
 import type { Env } from "../types";
 import type { BabbleAddressContext } from "./address";
-import { AI_TIMEOUT_MS, babbleAiFailure, babbleAiModel, babbleAiText, generateAiBabble, generateWebBabble, skipAiReply, supportsBabbleVision } from "./ai";
+import { AI_TIMEOUT_MS, babbleAiFailure, babbleAiModel, babbleAiText, generateAiBabble, generateWebBabble, skipAiReply } from "./ai";
 import type { FilterOutcome, FilterTrigger } from "./filters";
 import { babbleReplyEntities, mentionReferences } from "./mentions";
 import type { AiReply } from "./mentions";
@@ -10,7 +10,7 @@ import { assistantTurn, memoryInput, quotedTurn, replyAnchor, safeParent, speake
 import type { MemoryInput } from "./thread";
 import { replyBabbleReaction } from "./reactions";
 import { rememberIntent } from "./rules";
-import { BabbleVisionError, babbleMedia, prepareBabbleVisual, viewableUserMessage } from "./vision";
+import { BabbleVisionError, babbleMedia, canUseBabbleMedia, prepareBabbleVisual, viewableUserMessage } from "./vision";
 import { githubFileUrl, readGitHubFile, WEB_READ_CHAT_LIMIT, WebReadError } from "./web";
 
 const AI_UNAVAILABLE = "ИИ сейчас недоступен. Попробуйте позже.";
@@ -108,7 +108,8 @@ export async function replyBabble(ctx: BotContext, env: Env, args?: string, filt
     ? [msg, manual ? target : quoted].find((message) => babbleMedia(message)) : undefined;
   let media = babbleMedia(mediaMessage);
   const sticker = media?.kind === "sticker";
-  const attachmentLabel = sticker ? "[стикер]" : media?.kind === "document" ? "[изображение]" : "[фото]";
+  const video = media?.kind === "video";
+  const attachmentLabel = video ? "[видео]" : sticker ? "[стикер]" : media?.kind === "document" ? "[изображение]" : "[фото]";
   const reply_parameters = {
     message_id: manual && !args && mediaMessage !== msg && target?.chat.id === chat.id && (!media || quoted)
       ? target.message_id : msg.message_id,
@@ -133,7 +134,8 @@ export async function replyBabble(ctx: BotContext, env: Env, args?: string, filt
       (!manual && mediaMessage.forward_origin))) {
     if (manual) {
       await ctx.reply(sticker ? "ИИ может посмотреть только стикер пользователя из этой ветки."
-        : "ИИ может посмотреть только фото пользователя из этой ветки.", { reply_parameters });
+        : video ? "ИИ может посмотреть только видео пользователя из этой ветки."
+          : "ИИ может посмотреть только фото пользователя из этой ветки.", { reply_parameters });
       return;
     }
     media = undefined;
@@ -148,20 +150,22 @@ export async function replyBabble(ctx: BotContext, env: Env, args?: string, filt
   const visionEnabled = async () => {
     if (privateChat) return true;
     const settings = await activity.babbleVisionSettings();
-    return settings.mode === "ai" && settings.vision;
+    return settings.mode === "ai" && settings.vision && (!video || settings.video);
   };
-  if (media && !supportsBabbleVision(model)) {
+  if (media && !canUseBabbleMedia(media, env)) {
     if (manual) {
-      await ctx.reply(sticker ? "Просмотр стикеров недоступен с выбранной моделью Workers AI."
-        : "Просмотр фото недоступен с выбранной моделью Workers AI.", { reply_parameters });
+      await ctx.reply(video ? "Просмотр видео недоступен: модель Clef-Omni выключена в настройках Worker."
+        : sticker ? "Просмотр стикеров недоступен с выбранной моделью Workers AI."
+          : "Просмотр фото недоступен с выбранной моделью Workers AI.", { reply_parameters });
       return;
     }
     media = undefined;
   }
   if (media && !await visionEnabled()) {
     if (manual) {
-      const name = sticker ? "стикеров" : "фото";
-      await ctx.reply(`Просмотр ${name} выключен. Администратор может включить его: /babblesettings vision on.`, { reply_parameters });
+      const name = video ? "видео" : sticker ? "стикеров" : "фото";
+      const setting = video ? "video" : "vision";
+      await ctx.reply(`Просмотр ${name} выключен. Администратор может включить его: /babblesettings ${setting} on.`, { reply_parameters });
       return;
     }
     media = undefined;
@@ -237,11 +241,16 @@ export async function replyBabble(ctx: BotContext, env: Env, args?: string, filt
       } catch (error) {
         if (error instanceof BabbleVisionError) {
           console.warn("Babble vision unavailable", { reason: error.reason, kind: media?.kind });
-          answer = { text: sticker
-            ? error.reason === "no_preview" || error.reason === "too_large" ? "У стикера нет подходящего неподвижного превью."
-              : "Не удалось открыть изображение стикера из Telegram."
-            : error.reason === "too_large" ? "Фото слишком большое. Попробуйте отправить его в меньшем размере."
-              : "Не удалось открыть фото из Telegram. Попробуйте отправить его снова." };
+          answer = { text: video
+            ? error.reason === "too_large" ? "Видео слишком большое. Отправьте ролик до 8 МБ и не длиннее 60 секунд."
+              : error.reason === "invalid_video" ? "Не удалось прочитать видео. Поддерживаются MP4 и WebM."
+                : error.reason === "limit" ? "Дневной лимит разбора видео для этого чата исчерпан. Попробуйте завтра."
+                  : "Не удалось загрузить видео из Telegram. Попробуйте отправить его снова."
+            : sticker
+              ? error.reason === "no_preview" || error.reason === "too_large" ? "У стикера нет подходящего неподвижного превью."
+                : "Не удалось открыть изображение стикера из Telegram."
+              : error.reason === "too_large" ? "Фото слишком большое. Попробуйте отправить его в меньшем размере."
+                : "Не удалось открыть фото из Telegram. Попробуйте отправить его снова." };
         } else {
           const failure = babbleAiFailure(error);
           console.warn("Babble AI inference failed", { model, ...failure });

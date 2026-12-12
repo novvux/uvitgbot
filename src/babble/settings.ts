@@ -2,6 +2,7 @@ import type { Context } from "grammy";
 import type { Command } from "../commands/types";
 import type { Env } from "../types";
 import { AI_TIMEOUT_MS, babbleAiModel, supportsBabbleVision } from "./ai";
+import { babbleVideoModel } from "./video";
 import type { BabbleSettings } from "./storage";
 import { findMatchingFilter, MAX_FILTER_CONTEXT_LENGTH } from "./filters";
 import type { FilterAction, FilterOutcome, FilterResult } from "./filters";
@@ -16,6 +17,7 @@ const USAGE = [
   "/babblesettings off — приостановить ответы и сбор памяти.",
   "/babblesettings memory — посмотреть настройки памяти ИИ.",
   "/babblesettings vision — посмотреть настройки разбора фото и стикеров.",
+  "/babblesettings video — посмотреть настройки разбора видео.",
   "/babblesettings filters — посмотреть фильтры для автоматических ответов.",
   "/babblesettings rules — посмотреть, что Бабл запомнил по просьбе участников.",
 ].join("\n");
@@ -27,14 +29,22 @@ const MEMORY_USAGE = [
   "/babblesettings memory clear — удалить историю, заметки, профили, фильтры и выученный стиль.",
 ].join("\n");
 
-function visionStatus(env: Env, { mode, vision }: Pick<BabbleSettings, "mode" | "vision">): string {
-  if (!vision) return "Просмотр фото и стикеров: выключен.";
-  if (mode !== "ai") return "Просмотр фото и стикеров: на паузе (нужен режим ai).";
-  if (!env.AI || !supportsBabbleVision(babbleAiModel(env.BABBLE_AI_MODEL))) return "Просмотр фото и стикеров: недоступен с текущими настройками Workers AI.";
-  return "Просмотр фото и стикеров: включён (/babble, упоминания и ответы боту).\nРежим memory proactive также может ставить реакции на новые фото и стикеры без команды.";
+function visionStatus(env: Env, { mode, vision, video }: Pick<BabbleSettings, "mode" | "vision" | "video">): string {
+  const photo = !vision ? "Просмотр фото и стикеров: выключен."
+    : mode !== "ai" ? "Просмотр фото и стикеров: на паузе (нужен режим ai)."
+      : !env.AI || !supportsBabbleVision(babbleAiModel(env.BABBLE_AI_MODEL))
+        ? "Просмотр фото и стикеров: недоступен с текущими настройками Workers AI."
+        : "Просмотр фото и стикеров: включён (/babble, упоминания и ответы боту).\nРежим memory proactive также может ставить реакции на новые фото и стикеры без команды.";
+  const clip = !vision ? "Просмотр видео: выключен вместе с общим просмотром медиа."
+    : !video ? "Просмотр видео: выключен."
+      : !babbleVideoModel(env) ? "Просмотр видео: выключен в настройках Worker (BABBLE_VIDEO_MODEL)."
+        : mode !== "ai" ? "Просмотр видео: на паузе (нужен режим ai)."
+          : !env.AI ? "Просмотр видео: недоступен: у этого Worker нет привязки AI."
+            : "Просмотр видео: включён (Clef-Omni, до 8 МБ и 60 секунд, до 12 разборов в день на чат).";
+  return `${photo}\n${clip}`;
 }
 
-function status(ctx: Context, env: Env, { mode, memory, vision, pollMinutes, style, expiredStyle }: BabbleSettings & {
+function status(ctx: Context, env: Env, { mode, memory, vision, video, pollMinutes, style, expiredStyle }: BabbleSettings & {
   memory: MemoryMode; pollMinutes: number; style: readonly StylePreference[]; expiredStyle?: ExpiredPreferences;
 }): string {
   const lines = [`Режим болтовни в этом чате: ${mode}.`];
@@ -46,7 +56,7 @@ function status(ctx: Context, env: Env, { mode, memory, vision, pollMinutes, sty
     if (ctx.msg?.has_protected_content) lines.push("Защищённый текст не передаётся в ИИ.");
     if (ctx.msg?.sender_chat) lines.push("Для ИИ отправьте /babble от своего имени, а не от имени группы или канала.");
   }
-  if (mode === "ai") lines.push(visionStatus(env, { mode, vision }));
+  if (mode === "ai") lines.push(visionStatus(env, { mode, vision, video }));
   if (memory !== "off" || mode === "ai") {
     lines.push(`Память ИИ: ${memory}${mode !== "ai" ? " (на паузе)" : ""}.`);
     if (memory !== "off") {
@@ -86,7 +96,7 @@ const utcTime = (ms: number) => `${new Date(ms).toISOString().slice(0, 19).repla
 
 export const babbleSettingsCommand: Command = {
   name: "babblesettings",
-  description: "Болтовня: status / ai / off / memory / vision / filters / rules",
+  description: "Болтовня: status / ai / off / memory / vision / video / filters / rules",
   adminOnly: true,
 
   handler: async (ctx, env) => {
@@ -139,7 +149,11 @@ export const babbleSettingsCommand: Command = {
     } else if (command === "vision") {
       const enabled = option === "on" ? true : option === "off" ? false : undefined;
       const current = await activity.babbleVisionSettings(enabled);
-      await ctx.reply(`${visionStatus(env, current)}\n/babblesettings vision on|off\nОтправьте фото, файл JPEG/PNG/WebP или стикер в ответ боту. Можно упомянуть бота в подписи или задать вопрос о вложении через /babble.\nОтветьте /babble react на сообщение, чтобы бот поставил реакцию вместо текста.`);
+      await ctx.reply(`${visionStatus(env, current)}\n/babblesettings vision on|off\nОтправьте фото, файл JPEG/PNG/WebP, стикер или видео в ответ боту. Можно упомянуть бота в подписи или задать вопрос о вложении через /babble.\nОтветьте /babble react на сообщение, чтобы бот поставил реакцию вместо текста.`);
+    } else if (command === "video") {
+      const enabled = option === "on" ? true : option === "off" ? false : undefined;
+      const current = await activity.babbleVideoSettings(enabled);
+      await ctx.reply(`${visionStatus(env, current)}\n/babblesettings video on|off\nБот смотрит до 60 секунд видео (MP4/WebM) и учитывает звук. Большие ролики и видео в документах не разбираются; при наличии превью бот учтёт хотя бы один кадр.`);
     } else if (command === "memory") {
       const action = option === "on" || option === "proactive" || option === "off" || option === "clear" ? option : undefined;
       const settings = await activity.babbleMemorySettings(chat.id, action);

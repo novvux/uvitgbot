@@ -1,9 +1,10 @@
 export type BabbleMode = "ai" | "off";
-export type BabbleSettings = { mode: BabbleMode; vision: boolean };
+export type BabbleSettings = { mode: BabbleMode; vision: boolean; video: boolean };
 
 type Store = DurableObjectStorage["kv"];
 const MODE_KEY = "babble:mode:v3";
 const VISION_KEY = "babble:vision:v1";
+const VIDEO_KEY = "babble:video:v1";
 const LEGACY_MODE_KEY = "babble:mode:v2";
 const LEGACY_AI_MODE_KEY = "babble:ai:mode:v1";
 
@@ -24,10 +25,12 @@ export function getBabbleMode(kv: Store): BabbleMode {
 }
 
 const visionSetting = (kv: Store) => kv.get<boolean>(VISION_KEY) ?? true;
+const videoSetting = (kv: Store) => kv.get<boolean>(VIDEO_KEY) ?? true;
 
-export function configureBabbleVision(kv: Store, enabled?: boolean): BabbleSettings {
+export function configureBabbleVision(kv: Store, enabled?: boolean, video?: boolean): BabbleSettings {
   if (enabled !== undefined) kv.put(VISION_KEY, enabled);
-  return { mode: getBabbleMode(kv), vision: visionSetting(kv) };
+  if (video !== undefined) kv.put(VIDEO_KEY, video);
+  return { mode: getBabbleMode(kv), vision: visionSetting(kv), video: videoSetting(kv) };
 }
 
 export function setBabbleMode(kv: Store, mode: BabbleMode): void {
