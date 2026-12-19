@@ -10,7 +10,7 @@
 		"enabled": true
 	},
 	"triggers": {
-		"crons": ["0 09 * * *"] // Every day at UTC.
+		"crons": ["0 17 * * *"] // Every day at UTC.
 	},
 	"vars": {
 		"DAILY_PHOTO_CHAT_ID": "-1003709176887",
