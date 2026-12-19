@@ -292,6 +292,7 @@ async function aiReply(update, prompt, target = update.message.message_id, expec
     assert.equal(input.max_tokens, 512);
     assert.equal(input.max_completion_tokens, undefined);
     assert.equal(input.chat_template_kwargs, undefined);
+    assert.equal(input.reasoning_effort, "low", "gpt-oss must not spend the whole output cap on hidden reasoning");
     if (input.tools) {
       assert.equal(input.tool_choice, undefined, "gpt-oss binding does not document tool_choice");
       assert.equal(input.parallel_tool_calls, undefined);

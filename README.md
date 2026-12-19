@@ -94,7 +94,9 @@ The default chat model is `@cf/openai/gpt-oss-20b` through the `AI` binding:
 128k context, function calling, no vision. While the account's estimated daily
 Workers AI usage leaves at least **3,000 of the 10,000 free neurons**, text
 chat turns automatically use `@cf/openai/gpt-oss-120b` instead; with less
-headroom the bot falls back to gpt-oss-20b. Override `BABBLE_AI_MODEL` in the
+headroom the bot falls back to gpt-oss-20b. Both gpt-oss models use low
+reasoning effort: hidden reasoning tokens share the 512-token output cap, and
+the default medium effort can exhaust it and return an empty reply. Override `BABBLE_AI_MODEL` in the
 top-level `vars` in `wrangler.jsonc` to pin another model, or set it to `off`
 to disable hosted inference without changing group settings. `npm run dev`
 uses the offline environment; `npm run test:babble-ai` uses mocks. If AI isn't

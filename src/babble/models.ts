@@ -20,12 +20,18 @@ export type BabbleModelProfile = {
 // Workers AI models do not share one completion-parameter shape. Keep the
 // differences here instead of spreading model IDs through the prompt code.
 const PROFILES: Record<string, BabbleModelProfile> = {
-  [DEFAULT_BABBLE_AI_MODEL]: { maxTokens: 512, maxTokensField: "max_tokens", vision: false, toolControl: false },
+  [DEFAULT_BABBLE_AI_MODEL]: {
+    maxTokens: 512, maxTokensField: "max_tokens", reasoningEffort: "low", vision: false, toolControl: false,
+  },
   [DEFAULT_BABBLE_VISION_MODEL]: {
     maxTokens: 384, maxTokensField: "max_completion_tokens",
     chatTemplateKwargs: { enable_thinking: false }, vision: true,
   },
-  "@cf/openai/gpt-oss-120b": { maxTokens: 512, maxTokensField: "max_tokens", vision: false, toolControl: false },
+  // gpt-oss counts hidden reasoning tokens against max_tokens; medium effort can
+  // exhaust the cap and return empty content on ordinary chat prompts.
+  "@cf/openai/gpt-oss-120b": {
+    maxTokens: 512, maxTokensField: "max_tokens", reasoningEffort: "low", vision: false, toolControl: false,
+  },
   "@cf/zai-org/glm-4.7-flash": { maxTokens: 512, maxTokensField: "max_completion_tokens", vision: false },
   "@cf/qwen/qwen3.8-27b": {
     maxTokens: 512, maxTokensField: "max_completion_tokens", reasoningEffort: "low", vision: true,
