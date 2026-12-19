@@ -18,8 +18,9 @@ globalThis.fetch = (input, init) => {
 };
 
 function mockAi(env: Env): Ai {
-  return {
+  const binding = {
     async run(model: string, input: unknown) {
+      if ((this as unknown) !== binding) throw new Error("AI binding method lost its receiver");
       const response = await fetch(`${env.TELEGRAM_API_ROOT}/test/ai`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -28,7 +29,8 @@ function mockAi(env: Env): Ai {
       if (!response.ok) throw new Error(`${response.headers.get("x-test-ai-code") ?? response.status}: mock inference error`);
       return response.json();
     },
-  } as Ai;
+  };
+  return binding as unknown as Ai;
 }
 
 export class ChatActivity extends AppChatActivity {

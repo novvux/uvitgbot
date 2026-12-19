@@ -135,8 +135,9 @@ export function trackedBabbleAi(env: Env, ai: Ai | undefined = env.AI): Ai | und
   if (!ai) return;
   return {
     run: async (model: string, input: unknown, options?: unknown) => {
-      const run = ai.run as (...args: unknown[]) => Promise<unknown>;
-      const output = options === undefined ? await run(model, input) : await run(model, input, options);
+      // Keep the original binding as the receiver; Workers AI rejects detached calls.
+      const binding = ai as unknown as { run: (model: string, input: unknown, options?: unknown) => Promise<unknown> };
+      const output = options === undefined ? await binding.run(model, input) : await binding.run(model, input, options);
       try {
         const cost = completionNeuronCost(model, input, output);
         if (cost > 0) await env.CHAT_ACTIVITY.getByName(BABBLE_USAGE_DO).recordBabbleNeurons(cost);
