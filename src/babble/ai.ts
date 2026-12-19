@@ -91,17 +91,10 @@ export function babbleAiText(text?: string): string {
   return (text ?? "").trim().slice(0, BABBLE_AI_TEXT_LIMIT);
 }
 
-export async function runBabbleCompletion(
-  ai: Ai, model: string, input: Record<string, unknown>, deadline = Date.now() + AI_TIMEOUT_MS,
-): Promise<{ content?: string; finishReason?: unknown; tool?: ToolCall }> {
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) throw new BabbleAiError("timeout");
-  const inference = ai.run(model, input);
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new BabbleAiError("timeout")), remaining);
-  });
-  const output: unknown = await Promise.race([inference, timeout]).finally(() => clearTimeout(timer));
+const MAX_OUTPUT_EXTENSIONS = 2;
+export const MAX_BABBLE_OUTPUT_TOKENS = 2048;
+
+function parseBabbleCompletion(output: unknown): { content?: string; finishReason?: unknown; tool?: ToolCall } {
   // Normalize the modern and legacy Workers AI completion shapes.
   type RawTool = { id?: unknown; function?: { name?: unknown; arguments?: unknown }; name?: unknown; arguments?: unknown };
   type RawFunctionCall = { name?: unknown; arguments?: unknown };
@@ -128,6 +121,43 @@ export async function runBabbleCompletion(
     function: { name, arguments: (typeof args === "string" ? args : JSON.stringify(args ?? {})).slice(0, name === "reply_with_mentions" ? 8192 : 512) },
   } : undefined;
   return { content, finishReason: choice?.finish_reason, tool };
+}
+
+export async function runBabbleCompletion(
+  ai: Ai, model: string, input: Record<string, unknown>, deadline = Date.now() + AI_TIMEOUT_MS,
+): Promise<{ content?: string; finishReason?: unknown; tool?: ToolCall }> {
+  const invoke = async (payload: Record<string, unknown>): Promise<unknown> => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new BabbleAiError("timeout");
+    const inference = ai.run(model, payload);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new BabbleAiError("timeout")), remaining);
+    });
+    return await Promise.race([inference, timeout]).finally(() => clearTimeout(timer));
+  };
+  let payload = input;
+  let result = parseBabbleCompletion(await invoke(payload));
+  // If the output cap (including gpt-oss reasoning tokens) truncated the reply,
+  // retry with more room instead of dropping the answer as unavailable.
+  for (let extension = 0; extension < MAX_OUTPUT_EXTENSIONS && result.finishReason === "length"; extension++) {
+    const field = typeof payload.max_tokens === "number" ? "max_tokens"
+      : typeof payload.max_completion_tokens === "number" ? "max_completion_tokens" : undefined;
+    if (!field) break;
+    const current = payload[field] as number;
+    const next = Math.min(MAX_BABBLE_OUTPUT_TOKENS, current * 2);
+    if (next <= current || deadline - Date.now() <= 0) break;
+    const nextPayload = { ...payload, [field]: next };
+    try {
+      const retried = parseBabbleCompletion(await invoke(nextPayload));
+      payload = nextPayload;
+      result = retried;
+    } catch {
+      // Preserve any partial answer from the first attempt.
+      break;
+    }
+  }
+  return result;
 }
 
 function completionOptions(model: string, maxTokens?: number) {

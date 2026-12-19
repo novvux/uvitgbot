@@ -74,6 +74,7 @@ const taggedCompletion = (text, mentions, content = null) => ({ choices: [{ mess
   type: "function", id: "tag_1", function: { name: "reply_with_mentions", arguments: JSON.stringify({ text, mentions }) },
 }] } }] });
 let memoryInference;
+let limitExtensionAttempts = 0;
 let rejectNextStickerDescription = false;
 let holdDownload;
 let releaseDownload;
@@ -176,6 +177,12 @@ const mock = createServer(async (req, res) => {
         : prompt.request === "Сохрани дословный ответ модели" ? exactReply
         : prompt.request === "Как называется наш проект?" && prompt.remembered?.some(({ key }) => key === "project") ? "Проект называется «Маяк»."
         : "<think>Скрыто.</think>Это ответ ИИ.";
+      if (prompt.request === "Проверка расширения лимита" && limitExtensionAttempts++ === 0) {
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+          choices: [{ finish_reason: "length", message: { content: null, reasoning_content: "Не показывать" } }],
+        }));
+        return;
+      }
       const choice = prompt.request === "Проверка лимита токенов"
         ? { finish_reason: "length", message: { content: null, reasoning_content: "Не показывать" } }
         : { message: { content: contentOut, reasoning_content: "Не показывать" } };
@@ -439,6 +446,11 @@ try {
   await aiReply(command("/babble Проверка недоступности", from(211)), { request: "Проверка недоступности" }, undefined, "ИИ сейчас недоступен. Попробуйте позже.");
   await aiReply(command("/babble Проверка квоты", from(213)), { request: "Проверка квоты" }, undefined, "Дневная квота Workers AI исчерпана. Попробуйте завтра.");
   await aiReply(command("/babble Проверка лимита токенов", from(214)), { request: "Проверка лимита токенов" }, undefined, "ИИ сейчас недоступен. Попробуйте позже.");
+  const extensionStart = calls.length;
+  await aiReply(command("/babble Проверка расширения лимита", from(217)), { request: "Проверка расширения лимита" });
+  assert.equal(calls.length, extensionStart + 2, "a truncated reply retries with a larger output cap");
+  assert.equal(calls[extensionStart].input.max_tokens, 512);
+  assert.equal(calls[extensionStart + 1].input.max_tokens, 1024);
   const beforeOff = calls.length;
   await send(command("/babblesettings off", { from: admin }));
   assert.match(await aiStatus(), /Режим болтовни в этом чате: off/u);

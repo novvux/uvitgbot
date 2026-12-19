@@ -96,7 +96,10 @@ Workers AI usage leaves at least **3,000 of the 10,000 free neurons**, text
 chat turns automatically use `@cf/openai/gpt-oss-120b` instead; with less
 headroom the bot falls back to gpt-oss-20b. Both gpt-oss models use low
 reasoning effort: hidden reasoning tokens share the 512-token output cap, and
-the default medium effort can exhaust it and return an empty reply. Override `BABBLE_AI_MODEL` in the
+the default medium effort can exhaust it and return an empty reply. If a reply
+still ends with `finish_reason: "length"`, the bot retries with a doubled output
+cap up to 2,048 tokens while the time budget allows; every attempt counts toward
+the shared daily neuron ledger. Override `BABBLE_AI_MODEL` in the
 top-level `vars` in `wrangler.jsonc` to pin another model, or set it to `off`
 to disable hosted inference without changing group settings. `npm run dev`
 uses the offline environment; `npm run test:babble-ai` uses mocks. If AI isn't
