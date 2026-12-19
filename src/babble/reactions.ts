@@ -2,8 +2,9 @@ import { Api, GrammyError } from "grammy";
 import type { Message, ReactionTypeEmoji } from "grammy/types";
 import type { BotContext } from "../commands/types";
 import type { Env } from "../types";
-import { AI_TIMEOUT_MS, babbleAiFailure, babbleAiModel, babbleAiText, generateBabbleReaction } from "./ai";
+import { AI_TIMEOUT_MS, babbleAiFailure, babbleAiText, generateBabbleReaction } from "./ai";
 import { babbleVisionModel, supportsBabbleVision } from "./models.ts";
+import { resolveBabbleChatModel, trackedBabbleAi } from "./usage";
 import { safeParent } from "./thread";
 import { BabbleVisionError, babbleMedia, canSeeIncomingMedia, canUseBabbleMedia, prepareBabbleVisual, viewableUserMessage } from "./vision";
 import type { MediaReactionClaim } from "./vision";
@@ -36,8 +37,8 @@ export async function setBabbleReaction(api: Api, chatId: number, messageId: num
 }
 
 async function reactToMessage(env: Env, target: Message, enabled: () => Promise<boolean>, claim?: MediaReactionClaim): Promise<void> {
-  const ai = env.AI;
-  const chatModel = babbleAiModel(env.BABBLE_AI_MODEL);
+  const ai = trackedBabbleAi(env);
+  const chatModel = await resolveBabbleChatModel(env);
   const media = babbleMedia(target);
   const text = babbleAiText(target.text ?? target.caption);
   if (!ai || !chatModel || (media ? !canUseBabbleMedia(media, env) : !text)) return;

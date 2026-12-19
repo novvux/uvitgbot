@@ -1,6 +1,7 @@
 import worker, { ChatActivity as AppChatActivity } from "../../src/index";
 import { ChatMemory, HISTORY_TTL_MS, MAX_NOTES } from "../../src/babble/memory";
 import { DEFAULT_BABBLE_AI_MODEL, DEFAULT_BABBLE_VISION_MODEL } from "../../src/babble/models.ts";
+import { BABBLE_USAGE_DO, BABBLE_USAGE_KEY, dayNumber } from "../../src/babble/usage";
 import type { Env } from "../../src/types";
 
 export { DailyPhoto } from "../../src/index";
@@ -37,6 +38,13 @@ export class ChatActivity extends AppChatActivity {
 
   testAlarmTime(): Promise<number | null> {
     return this.ctx.storage.getAlarm();
+  }
+
+  testSetDailyNeurons(neurons: number): number {
+    const { kv } = this.ctx.storage;
+    kv.delete(BABBLE_USAGE_KEY);
+    if (neurons > 0) kv.put(BABBLE_USAGE_KEY, { day: dayNumber(), neurons });
+    return this.babbleDailyNeurons();
   }
 
   async runTestAlarm(): Promise<void> {
@@ -134,12 +142,12 @@ export class ChatActivity extends AppChatActivity {
       const now = Date.now();
       sql.exec(`INSERT INTO babble_history (message_id, topic, author, text, search, saved_at) VALUES
         (1, 0, 'User', 'Expired', 'expired', ?), (2, 0, 'User', 'Recent', 'recent', ?)
-      `, now - 3 * 3_600_000, now - 30 * 60_000);
+      `, now - HISTORY_TTL_MS - 1000, now - 30 * 60_000);
       sql.exec(`WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < ?)
         INSERT INTO babble_notes (topic, key, text, source_id, expires_at)
         SELECT 0, 'note-' || id, 'Legacy note', 2, ? + id FROM ids
       `, MAX_NOTES + 10, now + 86_400_000);
-      sql.exec("INSERT INTO babble_notes VALUES (0, 'expired', 'Expired note', 1, ?)", now - 1000);
+      sql.exec("INSERT INTO babble_notes (topic, key, text, source_id, expires_at) VALUES (0, 'expired', 'Expired note', 1, ?)", now - 1000);
     }
     // Run the production constructor against the legacy storage snapshot.
     new AppChatActivity(this.ctx, this.env);
@@ -156,13 +164,19 @@ export default {
     const path = new URL(request.url).pathname;
     if (["/test/legacy", "/test/memory-alarm", "/test/next-alarm", "/test/expire-history", "/test/legacy-history", "/test/notes",
       "/test/expire-note", "/test/expire-stickers", "/test/profiles", "/test/legacy-rules", "/test/remembered", "/test/history-row",
-      "/test/learned-style", "/test/legacy-activity", "/test/activity"].includes(path)) {
+      "/test/learned-style", "/test/legacy-activity", "/test/activity", "/test/ai-usage"].includes(path)) {
       if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) return new Response(null, { status: 403 });
-      const { chatId, mode, previous, seedMemory, key, expireUserId, expireReplyPreference, expireStyle, expireKey, messageId, userId } = await request.json<{
+      const { chatId, mode, previous, seedMemory, key, expireUserId, expireReplyPreference, expireStyle, expireKey, messageId, userId, set, add } = await request.json<{
         chatId: number; mode: string; previous?: string; seedMemory?: boolean; key: string; messageId: number; userId: number;
-        expireUserId?: number; expireReplyPreference?: boolean; expireStyle?: boolean; expireKey?: string;
+        expireUserId?: number; expireReplyPreference?: boolean; expireStyle?: boolean; expireKey?: string; set?: number; add?: number;
       }>();
       const namespace = env.CHAT_ACTIVITY as DurableObjectNamespace<ChatActivity>;
+      if (path === "/test/ai-usage") {
+        const usage = namespace.getByName(BABBLE_USAGE_DO);
+        if (typeof set === "number") return Response.json({ neurons: await usage.testSetDailyNeurons(set) });
+        if (typeof add === "number") return Response.json({ neurons: await usage.recordBabbleNeurons(add) });
+        return Response.json({ neurons: await usage.babbleDailyNeurons() });
+      }
       const activity = namespace.getByName(String(chatId));
       if (path === "/test/legacy") return Response.json(await activity.testLegacyBabble(mode, previous, seedMemory));
       else if (path === "/test/memory-alarm") await activity.runTestAlarm();

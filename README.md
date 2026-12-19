@@ -91,12 +91,22 @@ AI Free quota](https://developers.cloudflare.com/workers-ai/platform/pricing/)
 still applies. There is no fallback engine if inference fails.
 
 The default chat model is `@cf/openai/gpt-oss-20b` through the `AI` binding:
-128k context, function calling, no vision. Override it with `BABBLE_AI_MODEL` in
-the top-level `vars` in `wrangler.jsonc`, or set it to `off` to disable hosted
-inference without changing group settings. `npm run dev` uses the offline
-environment; `npm run test:babble-ai` uses mocks. If AI isn't responding, check
-`/babblesettings status` and `npx wrangler tail --env=""`. Inference failure
-logs include the model and error category, not the prompt or reply.
+128k context, function calling, no vision. While the account's estimated daily
+Workers AI usage leaves at least **3,000 of the 10,000 free neurons**, text
+chat turns automatically use `@cf/openai/gpt-oss-120b` instead; with less
+headroom the bot falls back to gpt-oss-20b. Override `BABBLE_AI_MODEL` in the
+top-level `vars` in `wrangler.jsonc` to pin another model, or set it to `off`
+to disable hosted inference without changing group settings. `npm run dev`
+uses the offline environment; `npm run test:babble-ai` uses mocks. If AI isn't
+responding, check `/babblesettings status` and `npx wrangler tail --env=""`.
+Inference failure logs include the model and error category, not the prompt or
+reply.
+
+The Worker keeps an account-wide estimate of daily neuron use in a singleton
+Durable Object, reset at 00:00 UTC. Every AI call through the chat, media,
+reader, web, and reaction paths updates it using returned token usage when
+available and a token estimate otherwise. This is a best-effort local guard,
+not a replacement for Cloudflare's authoritative quota check.
 
 Media turns use a separate vision model, `@cf/google/gemma-4-26b-a4b-it` by
 default (256k context, function calling, vision). Override it with
@@ -107,10 +117,11 @@ model change without losing image analysis.
 
 The free allocation is shared: at roughly 2k input + 200 output tokens,
 gpt-oss-20b costs about 42 neurons per text reply versus 24 for Gemma, while a
-Gemma media turn is unchanged. gpt-oss-20b is billed at 18,182 input /
-27,273 output neurons per million tokens; Gemma at 9,091 / 27,273. Text replies
-therefore consume the 10,000-neuron daily allowance faster, but media turns do
-not duplicate the chat inference.
+Gemma media turn is unchanged. gpt-oss-120b costs about 77 neurons for the
+same reply. gpt-oss-20b is billed at 18,182 input / 27,273 output neurons per
+million tokens, gpt-oss-120b at 31,818 / 68,182, and Gemma at 9,091 / 27,273.
+Text replies therefore consume the 10,000-neuron daily allowance faster, but
+media turns do not duplicate the chat inference.
 
 Video uses `@cf/cloudflare/clef-omni` independently of both chat and vision
 models. Set `BABBLE_VIDEO_MODEL=off` in the same `vars` to disable video
@@ -142,8 +153,9 @@ memory. Inference still uses the account's shared Workers AI quota.
 
 #### Photo, sticker, and video vision
 
-Photos and stickers use the Gemma 4 vision model; text chat uses gpt-oss-20b;
-video uses Clef-Omni. Send a Telegram photo, an image as a file, a sticker, or a
+Photos and stickers use the Gemma 4 vision model; text chat uses gpt-oss-20b,
+or gpt-oss-120b while the daily neuron budget has headroom; video uses
+Clef-Omni. Send a Telegram photo, an image as a file, a sticker, or a
 short video in a private chat and the bot replies without a command. In groups using `ai`, attach the
 media directly to a reply to the bot or mention the bot in the caption. The
 bot can also see the attachment when you mention it while replying to a media
@@ -231,12 +243,12 @@ bot. A group admin can choose one of the following in `ai` mode:
 | `/babblesettings memory on` | Keep recent text, extract notes and member profiles, and learn reply style; reply only to normal Babble triggers |
 | `/babblesettings memory proactive` | Also let the bot manage keyword filters, reply, or react with emoji without a command |
 | `/babblesettings memory off` | Pause collection, reading, personalization, proactive posts, and history lookup |
-| `/babblesettings memory clear` | Delete history, notes, profiles, learned style, and keyword filters without changing the mode |
+| `/babblesettings memory clear` | Delete history, notes, topic summaries, profiles, learned style, and keyword filters without changing the mode |
 | `/babblesettings memory` | Show the mode, models, learned style, and current reader interval |
 
 The `babble_history` table is a short-lived buffer for reply context, search,
-and unread reader batches. The bot uses up to 500 characters per eligible
-message for **2 hours** after saving it. An alarm deletes expired rows in
+and unread reader batches. The bot uses up to 1000 characters per eligible
+message for **12 hours** after saving it. An alarm deletes expired rows in
 batches, so they can still show in Data Studio until cleanup (normally within
 another hour). On upgrade, the first invocation of each existing object removes
 history outside the new window. It can't fetch messages from before opt-in.
@@ -252,16 +264,19 @@ A Durable Object alarm sends a bounded batch of unread messages to
 adjust the interval for its group to **2–20 minutes** to make active discussions
 more timely or save quota in quiet chats. It doesn't call AI when there's
 nothing new to read. It extracts up to **6 notes per batch** about slang, jokes,
-decisions, and group projects, not personal profiles. The separate `babble_notes`
-table keeps up to **200 notes per group** across all topics, not one note per
+decisions, and group projects, not personal profiles, and maintains up to **two
+rolling topic summaries** per batch in `babble_summaries`. The separate `babble_notes`
+table keeps up to **400 notes per group** across all topics, not one note per
 message. The same key in the same topic updates the existing note. At the cap,
 notes expiring soonest are removed first. For each note the reader chooses a
 retention period of **1 hour to 30 days** from when it is saved or updated. The
 Worker defaults to **24 hours** if the model omits the duration or supplies an
 invalid one, and caps longer durations at **30 days**. The notes expire, not
 the Durable Object itself or its unrelated state. There are at most **288 batches
-per group per UTC day**; the chat, vision, and reader models still share the
-account's free Workers AI quota, so that quota can run out sooner. On a busy day not every message will be summarized,
+per group per UTC day**, and the reader estimates its own neuron spend per
+batch, pausing background reads for the rest of the UTC day after about
+**4,000 neurons** so the chat and vision models keep most of the account's free
+Workers AI quota. On a busy day not every message will be summarized,
 but eligible text is still searchable while retained. Set `BABBLE_READER_MODEL`
 in the production Wrangler `vars` to override the reader, or `off` to keep
 recent history without background inference.
@@ -293,8 +308,10 @@ from the reader's existing reply budget (one per hour, six per UTC day), but
 shared with automatic photo and sticker reactions. If a reaction is not
 allowed or delivery fails, the bot doesn't post a text fallback.
 
-On replies, the chat model gets up to **eight preceding messages from the reply
-chain**, in order. The bot sends the model a separate addressee signal for
+On replies, the chat model gets up to **twelve preceding messages from the reply
+chain**, in order, plus up to five older messages from the same topic as
+background and the topic's rolling summary. Each turn carries its timestamp and
+relative age, so the model can tell old facts from recent ones. The bot sends the model a separate addressee signal for
 commands, name calls, Telegram mentions, and replies to the bot. The author
 of a quoted message isn't necessarily the person being addressed. With group
 memory enabled, a short follow-up such as `А что ты думаешь?` can also work
@@ -315,9 +332,11 @@ reader still uses temporary speaker labels instead of Telegram user IDs.
 The model doesn't use unrelated recent messages as conversation turns. If a
 link is missing (for example, from before the upgrade), the chain stops;
 Telegram still supplies the immediate quote. For messages outside a reply
-chain it gets a few recent messages from the same topic. It can also use
-`chat_history` to search or fetch retained text within the group. This requires
-a chat model that supports function calling.
+chain it gets up to six recent messages from the same topic. It can also use
+`chat_history` to search or fetch retained text within the group, optionally
+filtered by `author_id`. If the answer isn't in the context, notes, profiles,
+or tool results, the prompt tells the model to say it doesn't remember instead
+of inventing facts. This requires a chat model that supports function calling.
 
 #### Tagging people
 
@@ -335,25 +354,27 @@ participants.
 
 #### Member profiles
 
-With `ai` and group memory enabled, the same reader can remember hobbies,
-contributions to group projects, and reply preferences that people state in
-their own messages. For example, `Я увлекаюсь фотографией` can help Бабл make
-a relevant comparison next time it answers that person. Members don't need to
-fill in a form. No entry is created without a source message, and the reader
-is instructed not to record private details, guesses, or claims about other
-people.
+With `ai` and group memory enabled, the same reader can remember interests,
+roles, skills, preferences, contributions to group projects, and reply
+preferences that people state in their own messages. For example,
+`Я увлекаюсь фотографией` can help Бабл make a relevant comparison next time
+it answers that person. Members don't need to fill in a form. No entry is
+created without a source message, and the reader is instructed not to record
+private details, guesses, or claims about other people.
 
 Profiles live in `babble_profiles` in the same Durable Object, separate from
-the 200 group notes. Each person can have up to three entries of at most 120
-characters each, one per category, with up to 600 entries total per group.
-Hobbies and project facts expire after 30 days. Reply preferences expire after
-**24 hours**; only a marker that the preference existed remains, not its text.
-The reply model receives only the current speaker's profile in that group.
-Profiles aren't used in DMs or to choose whom to approach or react to.
+the 400 group notes. Each person can have up to eight facts of at most 160
+characters each, keyed by `(user_id, key)`, with up to 2,000 facts total per
+group. Facts about interests, roles, skills, and projects expire after **90
+days**. Reply preferences expire after **24 hours**; only a marker that the
+preference existed remains, not its text. The reply model receives the current
+speaker's profile plus profiles of the quoted author and explicitly mentioned
+participants when available. Profiles aren't used in DMs or to choose whom to
+approach or react to.
 
 Use `/babble profile off` in the group to delete your profile there and prevent
 new entries. `/babble profile on` resumes learning from new messages. This
-setting doesn't change the group's ordinary two-hour message buffer. Admins can
+setting doesn't change the group's ordinary 12-hour message buffer. Admins can
 use `memory clear` to clear all profiles alongside the other memory data; this
 does not undo individual opt-outs.
 

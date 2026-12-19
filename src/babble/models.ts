@@ -2,6 +2,8 @@ import type { Env } from "../types";
 
 /** Fast text model for ordinary chat turns. Media turns stay on the vision model. */
 export const DEFAULT_BABBLE_AI_MODEL = "@cf/openai/gpt-oss-20b";
+/** Stronger chat model used automatically while the daily neuron budget has headroom. */
+export const PREMIUM_BABBLE_AI_MODEL = "@cf/openai/gpt-oss-120b";
 /** Gemma remains the image/sticker/video-thumbnail model. */
 export const DEFAULT_BABBLE_VISION_MODEL = "@cf/google/gemma-4-26b-a4b-it";
 

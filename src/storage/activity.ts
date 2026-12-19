@@ -12,6 +12,7 @@ import type { HistoryMessage, MemberIdentity, MemoryInput, ReplyAnchor, Speaker 
 import type { MentionReferences } from "../babble/mentions";
 import { babbleAiModel } from "../babble/ai";
 import { babbleVisionModel, supportsBabbleVision } from "../babble/models.ts";
+import { addDailyNeurons, readDailyNeurons, trackedBabbleAi } from "../babble/usage";
 import { babbleReaderModel, runMemoryAlarm } from "../babble/reader";
 import { ChatRequestedMemory } from "../babble/rules";
 import type { RememberChange, RememberResult, RememberSettingsAction } from "../babble/rules";
@@ -185,6 +186,15 @@ export class ChatActivity extends DurableObject<Env> {
     return getBabbleMode(this.ctx.storage.kv) === "ai";
   }
 
+  /** Shared daily Workers AI neuron usage, stored on the singleton usage Durable Object. */
+  babbleDailyNeurons(now = Date.now()): number {
+    return readDailyNeurons(this.ctx.storage.kv, now);
+  }
+
+  recordBabbleNeurons(neurons: number, now = Date.now()): number {
+    return addDailyNeurons(this.ctx.storage.kv, neurons, now);
+  }
+
   private requestedMemory(): ChatRequestedMemory {
     return this.#requestedMemory ??= new ChatRequestedMemory(this.ctx.storage);
   }
@@ -244,7 +254,7 @@ export class ChatActivity extends DurableObject<Env> {
   }
 
   babbleStickerDescription(sticker: Sticker, privateChat: boolean, deadline: number, claim?: MediaReactionClaim) {
-    const ai = this.env.AI;
+    const ai = trackedBabbleAi(this.env);
     const model = babbleVisionModel(this.env);
     if (!ai || !model || !supportsBabbleVision(model)) return;
     const enabled = () => {
@@ -258,7 +268,7 @@ export class ChatActivity extends DurableObject<Env> {
   }
 
   babbleVideoDescription(video: BabbleVideo, privateChat: boolean, deadline: number, claim?: MediaReactionClaim) {
-    const ai = this.env.AI;
+    const ai = trackedBabbleAi(this.env);
     const model = babbleVideoModel(this.env);
     if (!ai || !model) return;
     const enabled = () => {
@@ -297,8 +307,11 @@ export class ChatActivity extends DurableObject<Env> {
       SELECT user_id, name, username FROM activity WHERE identity_message_id IS NOT NULL
         AND user_id IN (${tags.userIds.map(() => "?").join(", ")})
     `, ...tags.userIds).toArray());
+    const relatedAuthorIds = [
+      current.author_id, quote?.author_id, ...references.map(({ user_id }) => user_id),
+    ].filter((id): id is number => id !== null && id !== undefined && Number.isSafeInteger(id) && id > 0 && id !== profileAuthorId);
     return {
-      memory: this.#memory.context(topic, beforeId, request, anchor, replyOnly, profileAuthorId),
+      memory: this.#memory.context(topic, beforeId, request, anchor, replyOnly, profileAuthorId, relatedAuthorIds),
       requested: this.requestedMemory().context(),
       current: this.#memory.latestSpeaker(current),
       quote: quote && this.#memory.latestSpeaker(quote),

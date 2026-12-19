@@ -2,7 +2,7 @@ import { Api, Context, GrammyError } from "grammy";
 import type { BotContext, Command } from "../commands/types";
 import type { Env } from "../types";
 import type { BabbleAddressContext } from "./address";
-import { AI_TIMEOUT_MS, babbleAiFailure, babbleAiModel, babbleAiText, generateAiBabble, generateWebBabble, skipAiReply } from "./ai";
+import { AI_TIMEOUT_MS, babbleAiFailure, babbleAiText, generateAiBabble, generateWebBabble, skipAiReply } from "./ai";
 import type { FilterOutcome, FilterTrigger } from "./filters";
 import { babbleReplyEntities, mentionReferences } from "./mentions";
 import type { AiReply } from "./mentions";
@@ -10,6 +10,7 @@ import { assistantTurn, memoryInput, quotedTurn, replyAnchor, safeParent, speake
 import type { MemoryInput } from "./thread";
 import { replyBabbleReaction } from "./reactions";
 import { babbleVisionModel, supportsBabbleVision } from "./models.ts";
+import { resolveBabbleChatModel, trackedBabbleAi } from "./usage";
 import { rememberIntent } from "./rules";
 import { BabbleVisionError, babbleMedia, canUseBabbleMedia, prepareBabbleVisual, viewableUserMessage } from "./vision";
 import { githubFileUrl, readGitHubFile, WEB_READ_CHAT_LIMIT, WebReadError } from "./web";
@@ -38,8 +39,8 @@ async function replyBabbleWeb(ctx: BotContext, env: Env, args: string): Promise<
     await ctx.reply("В текстовой команде /babble web укажите HTTPS-ссылку на публичный файл GitHub, затем вопрос. Ссылки на репозиторий целиком и ссылки с параметрами не поддерживаются.", options);
     return;
   }
-  const ai = env.AI;
-  const model = babbleAiModel(env.BABBLE_AI_MODEL);
+  const ai = trackedBabbleAi(env);
+  const model = await resolveBabbleChatModel(env);
   if (!ai || !model) {
     await ctx.reply(AI_UNAVAILABLE, options);
     return;
@@ -141,8 +142,8 @@ export async function replyBabble(ctx: BotContext, env: Env, args?: string, filt
     }
     media = undefined;
   }
-  const ai = env.AI;
-  const chatModel = babbleAiModel(env.BABBLE_AI_MODEL);
+  const ai = trackedBabbleAi(env);
+  const chatModel = await resolveBabbleChatModel(env);
   if (!ai || !chatModel) {
     if (manual) await ctx.reply(AI_UNAVAILABLE, { reply_parameters });
     return;

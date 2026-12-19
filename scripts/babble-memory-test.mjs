@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { unstable_dev } from "wrangler";
-import { DEFAULT_BABBLE_AI_MODEL } from "../src/babble/ai.ts";
+import { DEFAULT_BABBLE_AI_MODEL, PREMIUM_BABBLE_AI_MODEL } from "../src/babble/ai.ts";
 import { editFilter, listFilters, matchFilter } from "../src/babble/filters.ts";
 import { PREFERENCE_TTL_MS } from "../src/babble/preferences.ts";
 import { PROFILE_TTL_MS } from "../src/babble/profiles.ts";
@@ -89,6 +89,11 @@ function inference({ model, input }) {
         { key: "проект", text: "Срок проекта изменился.", ttl_hours: 1, source_id: first.message_id },
       ] }));
     }
+    if (first.text === "Проверка сводки темы") {
+      return complete(JSON.stringify({ notes: [], summaries: [
+        { source_id: first.message_id, text: "Тема: проверяем сводку.", ttl_hours: 24 },
+      ] }));
+    }
     if (first.text.startsWith("Интервал: ")) {
       return complete(JSON.stringify({ notes: [], poll_minutes: Number(first.text.split(": ")[1]) }));
     }
@@ -130,7 +135,7 @@ function inference({ model, input }) {
       wake: { message_id: (skipped ?? first).message_id, reason: "Уместно ответить", chat_id: otherGroup.id },
     }));
   }
-  assert.equal(model, DEFAULT_BABBLE_AI_MODEL);
+  assert.ok(model === DEFAULT_BABBLE_AI_MODEL || model === PREMIUM_BABBLE_AI_MODEL, `unexpected chat model: ${model}`);
   smartCalls.push({ input, prompt });
   const toolsUsed = input.messages.filter(({ role }) => role === "tool").length;
   if (prompt.request === `Бабл, ${proactiveSignoff.text}`) {
@@ -405,15 +410,15 @@ try {
   }
   const newest = ancestors.at(-1);
   const branch = (await ask("Продолжи нашу ветку", { reply_to_message: inline(newest), from: lena }))[0].prompt;
-  assert.deepEqual(branch.prior_turns.map(({ message_id }) => message_id), ancestors.slice(-8).map(({ message }) => message.message_id));
-  assert.deepEqual(branch.prior_turns.map(({ author }) => author), ancestors.slice(-8).map(({ message }) => message.from.first_name));
+  assert.deepEqual(branch.prior_turns.map(({ message_id }) => message_id), ancestors.slice(-12).map(({ message }) => message.message_id));
+  assert.deepEqual(branch.prior_turns.map(({ author }) => author), ancestors.slice(-12).map(({ message }) => message.from.first_name));
   assert.equal(branch.current_author, "Лена");
   assert.equal(branch.reply_to.author, "Миша");
   assert.equal(branch.current_speaker, branch.prior_turns.at(-2).speaker);
   assert.notEqual(branch.current_speaker, branch.reply_to.speaker);
   assert.equal(branch.current_author_id, lena.id);
   assert.equal(branch.reply_to.author_id, misha.id);
-  assert.deepEqual(branch.prior_turns.map(({ author_id }) => author_id), ancestors.slice(-8).map(({ message }) => message.from.id));
+  assert.deepEqual(branch.prior_turns.map(({ author_id }) => author_id), ancestors.slice(-12).map(({ message }) => message.from.id));
   const previousAnswer = sent.at(-1);
   // Inspect the already-delivered answer as Telegram supplies it on a follow-up.
   const botParent = { ...inline(newest), message_id: previousAnswer.id, from: bot, text: previousAnswer.text };
@@ -1018,6 +1023,21 @@ try {
   assert.deepEqual(smartCalls.at(-1).prompt.remembered, [proactiveSignoff]);
   assert.equal(sent.at(-1).message_thread_id, 81);
   assert.equal(sent.at(-1).reply_parameters.message_id, wakeWithRule.message.message_id);
+
+  const summaryGroup = { ...group, id: group.id - 10 };
+  const summaryFields = { chat: summaryGroup };
+  await settings("ai", summaryFields);
+  await settings("memory on", summaryFields);
+  const summarySource = update("Проверка сводки темы", summaryFields);
+  await send(summarySource);
+  await alarm(summaryGroup);
+  const summaryPrompt = (await ask("Что обсуждали?", summaryFields))[0].prompt;
+  assert.equal(summaryPrompt.topic_summary, "Тема: проверяем сводку.");
+  assert.ok(summaryPrompt.summary_updated_at > 0);
+  await settings("memory clear", summaryFields);
+  const clearedSummary = (await ask("Что обсуждали?", summaryFields))[0].prompt;
+  assert.equal(clearedSummary.topic_summary, undefined);
+  assert.equal(clearedSummary.summary_updated_at, undefined);
 
   assert.deepEqual(errors, []);
   console.log("Babble memory, member profiles, group style, note TTLs, reply chains, and proactive context passed.");

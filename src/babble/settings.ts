@@ -3,7 +3,8 @@ import type { Command } from "../commands/types";
 import type { Env } from "../types";
 import { AI_TIMEOUT_MS, babbleAiModel } from "./ai";
 import { babbleVideoModel } from "./video";
-import { babbleVisionModel, supportsBabbleVision } from "./models.ts";
+import { babbleVisionModel, supportsBabbleVision, DEFAULT_BABBLE_AI_MODEL, PREMIUM_BABBLE_AI_MODEL } from "./models.ts";
+import { FREE_DAILY_NEURONS, PREMIUM_AI_MIN_NEURONS } from "./usage.ts";
 import type { BabbleSettings } from "./storage";
 import { findMatchingFilter, MAX_FILTER_CONTEXT_LENGTH } from "./filters";
 import type { FilterAction, FilterOutcome, FilterResult } from "./filters";
@@ -55,7 +56,9 @@ function status(ctx: Context, env: Env, { mode, memory, vision, video, pollMinut
     if (!model) lines.push("ИИ выключен в настройках Worker (BABBLE_AI_MODEL).");
     else if (!env.AI) lines.push("ИИ недоступен: у этого Worker нет привязки AI.");
     else {
-      lines.push(`Модель чата: ${model}.`);
+      lines.push(`Модель чата: ${model}${model === DEFAULT_BABBLE_AI_MODEL
+        ? `. Пока в дневном лимите остаётся не менее ${PREMIUM_AI_MIN_NEURONS} из ${FREE_DAILY_NEURONS} нейронов, отвечает ${PREMIUM_BABBLE_AI_MODEL}`
+        : ""}.`);
       lines.push(`Модель зрения: ${babbleVisionModel(env) ?? "выключена"}.`);
     }
     if (ctx.msg?.has_protected_content) lines.push("Защищённый текст не передаётся в ИИ.");

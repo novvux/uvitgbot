@@ -10,13 +10,14 @@ export type MemoryInput = Speaker & {
   recipient_id?: number | null; // For assistant turns: the user we answered, not necessarily the quoted author.
   kind: "user" | "bot" | "prompt" | "other_bot";
 };
-export type HistoryMessage = MemoryInput & { message_id: number };
+export type HistoryMessage = MemoryInput & { message_id: number; sent_at?: number | null };
 // null means Telegram indicated a reply, but its parent isn't safe to use.
 export type ReplyAnchor = { id: number; inline?: HistoryMessage } | null;
-export const REPLY_CHAIN_LIMIT = 8;
-export const HISTORY_TEXT_LIMIT = 500;
+export const REPLY_CHAIN_LIMIT = 12;
+export const HISTORY_TEXT_LIMIT = 1000;
 export const AUTHOR_NAME_LIMIT = 60;
 
+// Keep messages usable as context without sending contact details or hidden links to a model.
 const PRIVATE_ENTITY = new Set(["url", "text_link", "email", "phone_number", "code", "pre", "spoiler", "blockquote", "expandable_blockquote"]);
 export const PRIVATE_TEXT = /https?:\/\/|tg:\/\/|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\d(?:[ ()-]*\d){8,}/iu;
 export const scrub = (text: string) => text.replace(/[\s\x00-\x1f]+/gu, " ").trim();

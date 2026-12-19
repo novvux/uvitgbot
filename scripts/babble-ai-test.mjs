@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { unstable_dev } from "wrangler";
-import { BABBLE_AI_TEXT_LIMIT, DEFAULT_BABBLE_AI_MODEL, DEFAULT_BABBLE_VISION_MODEL } from "../src/babble/ai.ts";
+import { BABBLE_AI_TEXT_LIMIT, DEFAULT_BABBLE_AI_MODEL, DEFAULT_BABBLE_VISION_MODEL, PREMIUM_BABBLE_AI_MODEL } from "../src/babble/ai.ts";
+import { FREE_DAILY_NEURONS, PREMIUM_AI_MIN_NEURONS } from "../src/babble/usage.ts";
 import { PREFERENCE_TTL_MS } from "../src/babble/preferences.ts";
 import { rememberIntent } from "../src/babble/rules.ts";
 import { githubFileUrl, WEB_READ_BOT_LIMIT, WEB_READ_CHAT_LIMIT, WEB_READ_EXCERPT_BYTES } from "../src/babble/web.ts";
@@ -251,7 +252,7 @@ async function waitFor(predicate) {
   }
   assert.fail("timed out waiting for background AI reply");
 }
-async function aiReply(update, prompt, target = update.message.message_id, expected = "Это ответ ИИ.", visionCalls = 0) {
+async function aiReply(update, prompt, target = update.message.message_id, expected = "Это ответ ИИ.", visionCalls = 0, chatModel = PREMIUM_BABBLE_AI_MODEL) {
   const index = calls.length + visionCalls;
   const count = sent.length;
   assert.equal(await send(update), undefined, "acknowledge the webhook without an immediate Telegram reply");
@@ -262,7 +263,7 @@ async function aiReply(update, prompt, target = update.message.message_id, expec
   }
   const { input, prompt: actual } = calls[index];
   const expectedModel = actual.attachment_kind || actual.image_kind || actual.sticker_description || actual.video_description || actual.task === "describe_sticker"
-    ? DEFAULT_BABBLE_VISION_MODEL : DEFAULT_BABBLE_AI_MODEL;
+    ? DEFAULT_BABBLE_VISION_MODEL : chatModel;
   assert.equal(calls[index].model, expectedModel);
   assert.equal(actual.request, prompt.request);
   if (prompt.quoted_message) {
@@ -287,7 +288,7 @@ async function aiReply(update, prompt, target = update.message.message_id, expec
     assert.deepEqual(input.chat_template_kwargs, { enable_thinking: false });
     assert.equal(input.reasoning_effort, undefined);
     assert.doesNotMatch(input.messages[0].content, /\/no_think/u);
-  } else if (DEFAULT_BABBLE_AI_MODEL === "@cf/openai/gpt-oss-20b") {
+  } else if (expectedModel === DEFAULT_BABBLE_AI_MODEL || expectedModel === PREMIUM_BABBLE_AI_MODEL) {
     assert.equal(input.max_tokens, 512);
     assert.equal(input.max_completion_tokens, undefined);
     assert.equal(input.chat_template_kwargs, undefined);
@@ -359,12 +360,40 @@ try {
   const status = await aiStatus();
   assert.match(status, /Режим болтовни в этом чате: ai/u);
   assert.ok(status.includes(DEFAULT_BABBLE_AI_MODEL));
+  assert.ok(status.includes(PREMIUM_BABBLE_AI_MODEL));
   assert.match(await aiStatus({}, "disabled"), /ИИ выключен в настройках Worker/u);
   assert.match(await aiStatus({}, "missing"), /нет привязки AI/u);
   assert.match(await aiStatus({ has_protected_content: true }), /Защищённый текст не передаётся/u);
   assert.match(await aiStatus({ sender_chat: group }), /от своего имени/u);
   assert.equal(calls.length, 0, "status does not consume AI quota");
+
+  const aiUsage = async ({ set, add } = {}) => {
+    const response = await worker.fetch("/test/ai-usage", {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "test" },
+      body: JSON.stringify({ set, add }),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()).neurons;
+  };
+  const setUsage = async (neurons) => assert.equal(await aiUsage({ set: neurons }), neurons);
+
   await aiReply(command("/babble"), {});
+  assert.equal(calls.at(-1).model, PREMIUM_BABBLE_AI_MODEL, "a fresh daily budget uses the stronger chat model");
+  const usageAfterReply = await aiUsage();
+  assert.ok(usageAfterReply > 0, "solicited replies are recorded in the shared daily neuron ledger");
+
+  await setUsage(FREE_DAILY_NEURONS - PREMIUM_AI_MIN_NEURONS + 1);
+  await aiReply(command("/babble Запас нейронов", from(215)), { request: "Запас нейронов" },
+    undefined, "Это ответ ИИ.", 0, DEFAULT_BABBLE_AI_MODEL);
+  assert.ok(await aiUsage() > FREE_DAILY_NEURONS - PREMIUM_AI_MIN_NEURONS + 1,
+    "the fallback call still updates the daily ledger");
+
+  await setUsage(FREE_DAILY_NEURONS - PREMIUM_AI_MIN_NEURONS);
+  await aiReply(command("/babble Граница запаса", from(216)), { request: "Граница запаса" },
+    undefined, "Это ответ ИИ.", 0, PREMIUM_BABBLE_AI_MODEL);
+  await setUsage(0);
+
   const asked = command("/babble@test_bot Почему небо голубое?");
   await aiReply(asked, { request: "Почему небо голубое?" });
   assert.deepEqual(calls.at(-1).prompt.addressee, { speaker: "assistant", reason: "command" });
@@ -440,7 +469,7 @@ try {
   await upgradeLegacy(oldAll, "all");
   const retained = await upgradeLegacy(currentAi, "questions", "ai", true);
   assert.deepEqual(retained.history, [2], "migration prunes history outside the new window but keeps recent history");
-  assert.equal(retained.notes, 200, "migration trims existing notes over the per-chat cap");
+  assert.equal(retained.notes, 400, "migration trims existing notes over the per-chat cap");
   assert.match(await aiStatus({ chat: oldQuestions }), /Режим болтовни в этом чате: off/u, "don't widen question-only AI");
   assert.match(await aiStatus({ chat: oldMarkov }), /Режим болтовни в этом чате: off/u, "don't opt Markov chats into AI");
   assert.match(await aiStatus({ chat: oldAll }), /Режим болтовни в этом чате: ai/u, "keep legacy full AI opt-in");
