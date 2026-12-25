@@ -151,6 +151,15 @@ function inference({ model, input }) {
     if (!toolsUsed) return tool({ keyword: "Обсерватория", context: projectContext }, "filter_add");
     assert.equal(JSON.parse(input.messages.at(-1).content).result, "added");
   }
+  if (prompt.request === "Бабл, следи за словом пузырь") {
+    if (!toolsUsed) {
+      return complete('Точно, надуть пузырь — это весело, но рано или поздно он всё равно лопнет.\n{\n  "tool": "filter_add",\n  "arguments": {\n    "keyword": "пузырь",\n    "context": "Обсуждение экономических пузырей"\n  }\n}');
+    }
+    assert.equal(input.messages.at(-2).content, "Точно, надуть пузырь — это весело, но рано или поздно он всё равно лопнет.");
+    assert.equal(input.messages.at(-2).tool_calls?.[0]?.function?.name, "filter_add");
+    assert.equal(JSON.parse(input.messages.at(-1).content).result, "added");
+    return complete("Буду следить за словом.");
+  }
   if (prompt.request === "Проверь права на фильтры") {
     assert.ok(prompt.filters.some(({ keyword }) => keyword === "обсерватория"));
     assert.ok(!JSON.stringify(prompt).includes(projectContext), "normal turns don't get a filter's purpose");
@@ -551,6 +560,15 @@ try {
   assert.equal(lastTool(added).result, "added");
   await settings("filters", fields);
   assert.match(sent.at(-1).text, /обсерватория \(чат-модель\)/u);
+  const bubbleCalls = smartCalls.length;
+  const beforeBubble = sent.length;
+  await send(command("/babble Бабл, следи за словом пузырь", fields));
+  await waitFor(() => sent.length > beforeBubble);
+  assert.equal(sent[beforeBubble].text, "Буду следить за словом.");
+  assert.doesNotMatch(sent[beforeBubble].text, /filter_add|"tool"|"arguments"/u);
+  assert.equal(smartCalls.length, bubbleCalls + 2, "an embedded tool call still gets a follow-up completion");
+  await settings("filters", fields);
+  assert.match(sent.at(-1).text, /пузырь \(чат-модель\)/u);
   await ask("Проверь права на фильтры", fields);
   const beforeModelSkip = { calls: smartCalls.length, sends: sent.length };
   await send(update("Как там обсерватория?", fields));

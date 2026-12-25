@@ -296,10 +296,10 @@ async function aiReply(update, prompt, target = update.message.message_id, expec
     assert.equal(input.reasoning_effort, undefined);
     assert.doesNotMatch(input.messages[0].content, /\/no_think/u);
   } else if (expectedModel === DEFAULT_BABBLE_AI_MODEL || expectedModel === PREMIUM_BABBLE_AI_MODEL) {
-    assert.equal(input.max_tokens, 512);
+    assert.equal(input.max_tokens, 1024);
     assert.equal(input.max_completion_tokens, undefined);
     assert.equal(input.chat_template_kwargs, undefined);
-    assert.equal(input.reasoning_effort, "low", "gpt-oss must not spend the whole output cap on hidden reasoning");
+    assert.equal(input.reasoning_effort, "medium", "gpt-oss uses medium reasoning with room for the visible answer");
     if (input.tools) {
       assert.equal(input.tool_choice, undefined, "gpt-oss binding does not document tool_choice");
       assert.equal(input.parallel_tool_calls, undefined);
@@ -449,8 +449,8 @@ try {
   const extensionStart = calls.length;
   await aiReply(command("/babble Проверка расширения лимита", from(217)), { request: "Проверка расширения лимита" });
   assert.equal(calls.length, extensionStart + 2, "a truncated reply retries with a larger output cap");
-  assert.equal(calls[extensionStart].input.max_tokens, 512);
-  assert.equal(calls[extensionStart + 1].input.max_tokens, 1024);
+  assert.equal(calls[extensionStart].input.max_tokens, 1024);
+  assert.equal(calls[extensionStart + 1].input.max_tokens, 2048);
   const beforeOff = calls.length;
   await send(command("/babblesettings off", { from: admin }));
   assert.match(await aiStatus(), /Режим болтовни в этом чате: off/u);
@@ -1245,6 +1245,17 @@ try {
       memoryInference = undefined;
     }
   };
+  for (const [wire, expected] of [
+    ["<|start|>assistant<|channel|>final <|constrain|>text=Чистый ответ без разметки.<|return|>", "Чистый ответ без разметки."],
+    ["<|start|>assistant<|channel|>analysis<|message|>Скрытые рассуждения.<|end|><|start|>assistant<|channel|>final<|message|>Видимый ответ.<|return|>", "Видимый ответ."],
+  ]) {
+    memoryInference = () => completion(wire);
+    try {
+      await aiReply(update("Бабл, проверь формат", tagFields), { request: "Бабл, проверь формат" }, undefined, expected);
+    } finally {
+      memoryInference = undefined;
+    }
+  }
   memoryInference = ({ prompt }) => {
     assert.ok(prompt.tag_targets?.length, "the embedded mention JSON case needs a tag target");
     return completion('{"text":"👋 Алексей, привет.","mentions":[],"label":"Бабл"}');

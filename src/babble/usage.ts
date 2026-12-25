@@ -15,8 +15,8 @@ type UsageStore = {
 
 // Cloudflare Workers AI free tier: 10,000 Neurons per UTC day, shared by all models.
 export const FREE_DAILY_NEURONS = 10_000;
-// Leave a comfortable buffer before downgrading from gpt-oss-120b to gpt-oss-20b.
-export const PREMIUM_AI_MIN_NEURONS = 3_000;
+// Keep enough reserve for a few final premium replies before downgrading to gpt-oss-20b.
+export const PREMIUM_AI_MIN_NEURONS = 2_000;
 export const BABBLE_USAGE_DO = "babble:ai:usage";
 export const BABBLE_USAGE_KEY = "babble:ai:usage:v2";
 const UTC_DAY_MS = 86_400_000;

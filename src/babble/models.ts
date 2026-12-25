@@ -21,16 +21,16 @@ export type BabbleModelProfile = {
 // differences here instead of spreading model IDs through the prompt code.
 const PROFILES: Record<string, BabbleModelProfile> = {
   [DEFAULT_BABBLE_AI_MODEL]: {
-    maxTokens: 512, maxTokensField: "max_tokens", reasoningEffort: "low", vision: false, toolControl: false,
+    maxTokens: 1024, maxTokensField: "max_tokens", reasoningEffort: "medium", vision: false, toolControl: false,
   },
   [DEFAULT_BABBLE_VISION_MODEL]: {
     maxTokens: 384, maxTokensField: "max_completion_tokens",
     chatTemplateKwargs: { enable_thinking: false }, vision: true,
   },
-  // gpt-oss counts hidden reasoning tokens against max_tokens; medium effort can
-  // exhaust the cap and return empty content on ordinary chat prompts.
+  // gpt-oss counts hidden reasoning tokens against max_tokens. Medium effort improves
+  // answer quality; the larger cap and length-extension retry leave room for both.
   "@cf/openai/gpt-oss-120b": {
-    maxTokens: 512, maxTokensField: "max_tokens", reasoningEffort: "low", vision: false, toolControl: false,
+    maxTokens: 1024, maxTokensField: "max_tokens", reasoningEffort: "medium", vision: false, toolControl: false,
   },
   "@cf/zai-org/glm-4.7-flash": { maxTokens: 512, maxTokensField: "max_completion_tokens", vision: false },
   "@cf/qwen/qwen3.8-27b": {
