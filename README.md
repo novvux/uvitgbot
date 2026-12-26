@@ -535,25 +535,43 @@ Keep the setup key private.
 a machine that can reach Telegram, with `HTTPS_PROXY` support. Use `mode=commands`
 afterward to publish the menu.
 
-## Daily photo
+## Scheduled photos
 
 The Worker picks a random JPEG or PNG (up to 10 MB) from the top level of a
-public, passwordless Nextcloud folder share (Nextcloud 29 or newer). The default
-schedule is **09:00 UTC** every day, and the destination is channel
-`-1002846893841`. Change `triggers.crons` or `vars.DAILY_PHOTO_CHAT_ID` in
-`wrangler.jsonc` to use a different time or destination.
+public, passwordless Nextcloud folder share (Nextcloud 29 or newer). Each entry
+in `triggers.crons` in `wrangler.jsonc` posts one photo at that UTC time, so you
+can post multiple times a day by adding cron expressions (minimum 1-minute
+granularity). The current config posts at **09:00** and **17:00 UTC** to the
+chat in `vars.DAILY_PHOTO_CHAT_ID`, for example:
+
+```jsonc
+"triggers": {
+  "crons": [
+    "0 9 * * *",   // 09:00 UTC
+    "0 17 * * *",  // 17:00 UTC
+    "0 21 * * *"   // add more times as needed
+  ]
+}
+```
+
+Change `triggers.crons` or `vars.DAILY_PHOTO_CHAT_ID` in `wrangler.jsonc` to use
+different times, a different frequency (for example `"0 */6 * * *"` for every
+6 hours), or a different destination, then run `npm run deploy`.
 
 1. Make the bot a channel administrator with **Post Messages** permission.
-2. Deploy with `npm run deploy` to create the `DailyPhoto` Durable Object.
-3. Run `npx wrangler secret put NEXTCLOUD_SHARE_URL` and paste the public folder
+2. Run `npx wrangler secret put NEXTCLOUD_SHARE_URL` and paste the public folder
    link (for example, `https://cloud.example.com/s/SHARE_TOKEN`). Without this
    secret, the scheduled handler does nothing.
+3. Deploy with `npm run deploy` to register the crons and create the
+   `DailyPhoto` Durable Object.
 
-The bot records a send attempt for the channel and the scheduled UTC date
-**before** contacting Telegram. Restarts and replays of that date won't post
-again. If the Worker stops after recording the attempt, or Telegram's response
-is lost, that day may be skipped rather than risk a duplicate. The next date
-can post normally.
+The bot records a send attempt for the chat and the scheduled UTC minute
+**before** contacting Telegram. Restarts and replays of the same cron slot won't
+post again, while other cron slots on the same day still post normally. If the
+Worker stops after recording the attempt, or Telegram's response is lost, that
+slot is skipped rather than risking a duplicate; later slots are unaffected.
+On the first deploy after upgrading from date-based dedup, a slot may post once
+even if a photo already went out earlier that same day.
 
 ## Local development
 
@@ -577,9 +595,9 @@ Remove the API root override to hit the real API.
 ## Architecture
 
 ```
-src/index.ts             Telegram webhook and daily Cron Trigger
+src/index.ts             Telegram webhook and Cron Trigger photo posts
 src/nextcloud.ts         WebDAV image listing, random selection, and download
-src/storage/daily-photo.ts  per-channel SQLite ledger and Telegram photo upload
+src/storage/daily-photo.ts  per-chat SQLite slot ledger and Telegram photo upload
 src/setup.ts             publish Telegram command menus and manage the webhook
 src/commands/index.ts    registry: one array + one register loop
 src/commands/types.ts    Command interface (name, description, adminOnly, handler)

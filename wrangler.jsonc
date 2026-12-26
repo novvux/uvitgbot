@@ -11,9 +11,9 @@
 	},
 	"triggers": {
 		"crons": [
-		  "0 17 * * *",
-		  "0 9 * * *",
-		] // Every day at UTC.
+                  "0 9 * * *",    // 09:00 UTC
+                  "0 17 * * *",   // 17:00 UTC
+		]
 	},
 	"vars": {
 		"DAILY_PHOTO_CHAT_ID": "-1003709176887",

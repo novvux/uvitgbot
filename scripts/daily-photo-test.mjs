@@ -98,9 +98,9 @@ async function restart() {
   worker = undefined;
   worker = await start();
 }
-async function run(day) {
+async function run(day, hour = 9) {
   const params = new URLSearchParams({
-    cron: "0 9 * * *", time: String(Date.UTC(2026, 11, day, 9)), format: "json",
+    cron: `0 ${hour} * * *`, time: String(Date.UTC(2026, 11, day, hour)), format: "json",
   });
   const response = await worker.fetch(`/cdn-cgi/local/scheduled?${params}`);
   return response.json();
@@ -108,29 +108,40 @@ async function run(day) {
 try {
   await restart();
 
-  const results = await Promise.all([run(1), run(1)]);
+  const results = await Promise.all([run(1, 9), run(1, 9)]);
   assert.deepEqual(mockErrors, []);
   for (const { outcome } of results) assert.equal(outcome, "ok");
-  assert.equal(sends, 1, "concurrent triggers must only post once");
+  assert.equal(sends, 1, "concurrent triggers for the same slot must only post once");
+
+  assert.equal((await run(1, 17)).outcome, "ok");
+  assert.equal(sends, 2, "a second cron slot on the same day must post too");
+  assert.equal((await run(1, 9)).outcome, "ok");
+  assert.equal(sends, 2, "replaying an earlier slot must not post again");
 
   const listingsBeforeRestart = listings;
   await restart();
-  assert.equal((await run(1)).outcome, "ok");
-  assert.equal(sends, 1, "replaying after a restart must not post again");
+  assert.equal((await run(1, 9)).outcome, "ok");
+  assert.equal((await run(1, 17)).outcome, "ok");
+  assert.equal(sends, 2, "replaying after a restart must not post again");
   assert.equal(listings, listingsBeforeRestart, "replays skip the listing too");
 
   failDownload = true;
-  assert.equal((await run(2)).outcome, "exception");
-  assert.equal(sends, 1);
+  assert.equal((await run(2, 9)).outcome, "exception");
+  assert.equal(sends, 2);
   failDownload = false;
-  assert.equal((await run(2)).outcome, "ok");
-  assert.equal(sends, 2, "a failure before upload must not claim the date");
+  assert.equal((await run(2, 9)).outcome, "ok");
+  assert.equal(sends, 3, "a failure before upload must not claim the slot");
+  assert.equal((await run(2, 17)).outcome, "ok");
+  assert.equal(sends, 4, "the other slot on the same day is unaffected");
 
   failTelegram = true;
-  assert.equal((await run(3)).outcome, "exception");
+  assert.equal((await run(3, 9)).outcome, "exception");
   await restart();
-  assert.equal((await run(3)).outcome, "ok");
-  assert.equal(sends, 3, "an ambiguous upload must not be retried");
+  failTelegram = false;
+  assert.equal((await run(3, 9)).outcome, "ok");
+  assert.equal(sends, 5, "an ambiguous upload must not be retried");
+  assert.equal((await run(3, 17)).outcome, "ok");
+  assert.equal(sends, 6, "an ambiguous upload must not block later slots");
   assert.deepEqual(mockErrors, []);
   console.log("Daily photo scheduling, upload, and restart tests passed.");
 } finally {

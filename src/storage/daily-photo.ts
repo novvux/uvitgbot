@@ -3,19 +3,21 @@ import { Api, GrammyError, InputFile } from "grammy";
 import { randomPhoto } from "../nextcloud";
 import type { Env } from "../types";
 
-/** One SQLite-backed daily posting ledger per destination chat. */
+/** One SQLite-backed posting ledger per destination chat, keyed by scheduled UTC slot. */
 export class DailyPhoto extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    // The `day` column name stays for compatibility with existing Durable Objects;
+    // it stores the scheduled UTC minute (e.g. "2026-12-26T09:00").
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS attempts (day TEXT PRIMARY KEY)");
   }
 
-  async post(day: string): Promise<void> {
+  async post(slot: string): Promise<void> {
     const { DAILY_PHOTO_CHAT_ID: chatId, NEXTCLOUD_SHARE_URL: share, BOT_TOKEN, TELEGRAM_API_ROOT } = this.env;
     if (!chatId || !share) return;
 
     const { storage } = this.ctx;
-    if (storage.sql.exec("SELECT 1 FROM attempts WHERE day = ?", day).toArray().length) return;
+    if (storage.sql.exec("SELECT 1 FROM attempts WHERE day = ?", slot).toArray().length) return;
 
     const photo = await randomPhoto(share);
     if (!photo) {
@@ -25,7 +27,7 @@ export class DailyPhoto extends DurableObject<Env> {
 
     // Claim atomically after downloading, but commit before contacting Telegram.
     // Retain the claim even on timeout: Telegram may already have posted it.
-    const claim = storage.sql.exec("INSERT OR IGNORE INTO attempts (day) VALUES (?)", day);
+    const claim = storage.sql.exec("INSERT OR IGNORE INTO attempts (day) VALUES (?)", slot);
     if (!claim.rowsWritten) return;
     await storage.sync();
 

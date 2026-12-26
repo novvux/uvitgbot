@@ -66,12 +66,14 @@ export default {
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
     if (!env.NEXTCLOUD_SHARE_URL || !env.DAILY_PHOTO_CHAT_ID) return;
 
-    // Use the cron event's date, so a replay after midnight still has the same key.
-    const day = new Date(controller.scheduledTime).toISOString().slice(0, 10);
+    // Dedup by scheduled UTC minute, not just date: every cron slot in
+    // triggers.crons can post once per day, while replays of the same event
+    // (including after midnight) keep the same key.
+    const slot = new Date(controller.scheduledTime).toISOString().slice(0, 16);
     try {
-      await env.DAILY_PHOTO.getByName(env.DAILY_PHOTO_CHAT_ID).post(day);
+      await env.DAILY_PHOTO.getByName(env.DAILY_PHOTO_CHAT_ID).post(slot);
     } catch (err) {
-      console.error(`Daily photo job failed for ${day}:`, err);
+      console.error(`Daily photo job failed for ${slot}:`, err);
       throw err;
     }
   },
